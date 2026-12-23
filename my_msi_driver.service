@@ -7,6 +7,8 @@ ExecStart=/where/you/put/my_msi_driver -M 5 startd
 # Holds the control socket. systemd removes it when the service stops.
 RuntimeDirectory=coreliquid
 RuntimeDirectoryMode=0750
+# Holds the persisted cooling mode, which takes precedence over -M.
+StateDirectory=coreliquid
 ExecReload=/bin/kill -HUP $MAINPID
 ExecStop=/bin/kill -TERM $MAINPID
 KillMode=mixed

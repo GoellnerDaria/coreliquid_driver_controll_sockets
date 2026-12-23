@@ -49,7 +49,11 @@ I choose the primer because it seems to be the recommanded one these days.
 ## Usage
 my_msi_driver **-M** *mode* [ **startd** ]
 
-**-M** sets the cooling mode to *mode*.
+**-M** sets the cooling mode to *mode*. For the daemon this is only the default,
+used until a mode has been chosen over the control socket: from then on the mode
+is kept in `/var/lib/coreliquid/mode` and wins over **-M**, across restarts and
+reboots. To go back to **-M**, delete that file. Without **startd**, **-M** always
+applies.
 
 **startd** starts the driver daemon. This should rather be done through systemctl (see below).
 
@@ -60,8 +64,8 @@ If you want this program to run as a daemon on your system, just:
 sudo cp my_msi_driver.service /etc/systemd/system/
 ```
 
-In this file, adapt the ExecStart path for where you put the executable, and choose
-you cooling mode. Then run:
+In this file, you **must** replace the ExecStart path with where you put the
+executable before the first start, and choose your default cooling mode. Then run:
 
 ```bash
 sudo systemctl daemon-reload
@@ -92,9 +96,42 @@ single line starting with either `OK` or `ERR`:
 
 | Command | Answer | Effect |
 | --- | --- | --- |
-| `MODE `*n* | `OK` | Sets the cooling mode, same values as **-M** |
-| `STATUS` | `OK mode=5 temp=42` | Current mode and last CPU temperature read |
+| `MODE `*n* | `OK` | Sets the cooling mode, same values as **-M**, and keeps it across restarts |
+| `STATUS` | `OK mode=5 temp=42` | Current mode and last CPU temperature read, plus fan and pump speeds once the AIO has reported them |
 | `PING` | `OK` | Checks that the daemon is alive |
+| `CAPS` | `OK version=3 modes=0,1,2,4,5 persist=1 curves=0 rpm=1` | What this daemon supports |
+| `CURVE `*zone t:d ...* | `OK` | Stores a seven point curve for a zone, with `-DENABLE_CURVES` only |
+| `GETCURVE `*zone* | `OK zone=4 curve=30:60,...` | Reads a stored curve, with `-DENABLE_CURVES` only |
+
+`systemctl reload` re-reads the saved mode without restarting the daemon. If the
+`coreliquid` group is created after the daemon started, the socket picks it up
+within 30 seconds.
+
+### Custom curves (experimental)
+
+Mode 3 stays rejected unless the daemon is built with `-DENABLE_CURVES`. The
+report format comes from liquidctl's driver for the MPG K360, and has not been
+confirmed on the S360. Zones are 0 to 2 for the radiator fans, 3 for the
+waterblock fan and 4 for the pump. Every curve needs ascending temperatures,
+100 % at 85 °C or below, and at least 60 % for the pump or 20 % for the fans.
+`MODE 3` is refused until all five zones have a curve.
+
+Before enabling it, check the S360 at an idle CPU with `sensors` open:
+
+1. `sudo python3 tools/aio_probe.py` only reads. It has to show plausible speeds,
+   and if it reports no answer, stop here.
+2. Confirm that `coreliquidctl smart` works: it undoes everything below.
+3. With the `-DENABLE_CURVES` build running, give every zone a raised baseline and
+   enter mode 3, replacing `Z` with 0 to 4 in turn:
+   `coreliquidctl raw "CURVE Z 20:70 30:70 40:70 50:70 60:70 70:70 80:100"`,
+   then `coreliquidctl raw "MODE 3"`.
+4. Raise one zone at a time, the pump last, and check with the probe that only
+   that zone sped up:
+   `coreliquidctl raw "CURVE 3 20:100 30:100 40:100 50:100 60:100 70:100 80:100"`,
+   then `coreliquidctl raw "MODE 3"` to apply it.
+
+If the daemon is killed or crashes in mode 3, the duties hold at the last
+temperature it sent until something restarts it. A normal stop returns to Smart.
 
 For instance:
 
