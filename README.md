@@ -64,6 +64,12 @@ makepkg -si
 This builds the last commit of the clone, without uncommitted changes. To update, run
 `git pull` and `makepkg -si` again, then `sudo systemctl restart my_msi_driver`.
 
+If you use [custom profiles](#custom-profiles-experimental), build every update with
+`CURVES=1 makepkg -si`, or `make CURVES=1` on other distributions. A driver built without it
+can't run them: it starts in the last built-in mode instead and says so in the journal. The
+profile stays saved, and runs again once a driver with `CURVES=1` is started, unless you
+have chosen a mode in the meantime.
+
 ### Other distributions
 
 Install a C compiler, make, git and the headers of hidapi and libsensors. `coreliquidctl`

@@ -252,6 +252,42 @@ class WithoutCurvesTest(DaemonTest):
         self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45 aio=1 sensor=1")
         self.assertNotIn(3, modes_sent(daemon))
 
+        # The journal says why, once, and the profile is there for a build with curves
+        self.assertEqual(daemon.saved_state(), with_curves.saved_state())
+        daemon.reload()
+        daemon.wait_cycles()
+        lines = [line for line in daemon.log().splitlines() if "custom profile" in line]
+        self.assertEqual(len(lines), 1, daemon.log())
+        self.assertIn(UUID, lines[0])
+        self.assertIn("built without custom curves", lines[0])
+        self.assertIn("mode 2", lines[0])
+
+    def test_nothing_is_said_about_a_profile_that_was_not_active(self):
+        with_curves = self.daemon(curves=True)
+        with_curves.ask(NIGHT)
+        with_curves.ask("MODE 2")
+        with_curves.stop()
+
+        daemon = Daemon(self, curves=False)
+        daemon.write_state(with_curves.saved_state())
+        daemon.start("-M", "1")
+        self.assertNotIn("custom profile", daemon.log())
+
+
+class StableReasonTest(DaemonTest):
+    """The reasons that clients may compare with, listed in the README and interface.md."""
+
+    def test_cooler_not_connected(self):
+        daemon = self.daemon()
+        daemon.unplug()
+        for request in (NIGHT, "MODE 2"):
+            self.assertEqual(daemon.ask(request), "ERR cooler not connected")
+
+    def test_curves_unsupported(self):
+        daemon = self.daemon(curves=False)
+        for request in (NIGHT, "GETPROFILE"):
+            self.assertEqual(daemon.ask(request), "ERR curves unsupported")
+
 
 class RequestTest(DaemonTest):
     def test_modes(self):

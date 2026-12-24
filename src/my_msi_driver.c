@@ -185,6 +185,8 @@ long next_sensor_search = 0;
 
 // The state file's content, or empty if it holds nothing usable
 char saved_state[STATE_SIZE] = "";
+// Whether the journal says that the saved profile can't run in this build
+int profile_skipped = 0;
 // Whether the control socket has been handed over to the control group
 int group_applied = 0;
 long next_group_retry = 0;
@@ -485,8 +487,14 @@ int state_load(Choice *choice, int fallback_mode)
         return -1;
     }
     strcpy(saved_state, content);
-    if ((choice->mode == CUSTOMIZE) && !CURVES_ENABLED)
+    if ((choice->mode == CUSTOMIZE) && !CURVES_ENABLED) {
         choice->mode = (choice->last_builtin >= 0) ? choice->last_builtin : fallback_mode;
+        if (!profile_skipped)
+            fprintf(stderr, "Not running the saved custom profile %s: this driver was built "
+                            "without custom curves (CURVES=1). Using mode %d instead. The "
+                            "profile stays saved\n", choice->profile.id, choice->mode);
+        profile_skipped = 1;
+    }
     return 0;
 }
 

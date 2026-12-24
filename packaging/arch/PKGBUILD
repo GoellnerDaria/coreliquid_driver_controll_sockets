@@ -4,6 +4,7 @@
 # If the file was downloaded on its own, it builds the published repository.
 #
 # To allow custom profiles, which are experimental: CURVES=1 makepkg
+# That goes for every update too. Without it, a saved custom profile isn't run.
 
 pkgname=coreliquid-driver
 # Set by pkgver(), from DRIVER_VERSION in the source
