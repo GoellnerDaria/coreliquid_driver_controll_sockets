@@ -1,15 +1,18 @@
-// Stands in for hidapi and libsensors, so that the real daemon source can run
+// Stands in for hidapi, libsensors and the clock that counts sleep, so that the real daemon source can run
 // without a cooler. Linked instead of both libraries, never next to them.
 //
 // Everything is driven through small files in the "stub" directory under the
 // daemon's working directory, read again on every call. tests/daemon_harness.py
 // writes them; it documents what each one does.
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 #include <hidapi/hidapi.h>
 #include <sensors/sensors.h>
 #include <sensors/error.h>
@@ -92,6 +95,27 @@ static int must_fail(int report)
         return 0;
     index = seen++;
     return (index >= skip) && ((count < 0) || (index < skip + count));
+}
+
+// Takes the place of the C library's. CLOCK_BOOTTIME also counts the time the
+// system slept, which here is whatever the test says.
+int clock_gettime(clockid_t clock, struct timespec *now)
+{
+    long slept = 0;
+    int ret = (int)syscall(SYS_clock_gettime, clock, now);
+    int saved_errno = errno;
+
+    if ((ret == 0) && (clock == CLOCK_BOOTTIME)) {
+        read_file(STUB("slept"), "%ld", &slept);
+        now->tv_sec += slept / 1000;
+        now->tv_nsec += slept % 1000 * 1000000L;
+        if (now->tv_nsec >= 1000000000L) {
+            now->tv_sec++;
+            now->tv_nsec -= 1000000000L;
+        }
+        errno = saved_errno;    // the real one doesn't touch it either
+    }
+    return ret;
 }
 
 int HID_API_EXPORT hid_init(void)

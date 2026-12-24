@@ -32,6 +32,7 @@ ANY_REPORT = 0
 
 CYCLE_MS = 100          # instead of 2 s between two sensor readings
 RETRY_MS = 500          # instead of 10 s between two attempts to open the cooler
+WAKE_RETRY_MS = 1500    # instead of 30 s of quicker attempts after sleep
 SENSOR_RETRY_MS = 600   # instead of 30 s between two searches for a sensor
 PATIENCE = 5.0
 
@@ -50,6 +51,7 @@ def build(curves=False):
         command = [os.environ.get("CC", "gcc"), "-Wall", "-Wextra", "-Werror", "-g",
                    '-DCONTROL_DIR="run"', '-DSTATE_DIR="state"', f"-DCYCLE_MS={CYCLE_MS}",
                    f"-DAIO_RETRY_MS={RETRY_MS}", f"-DSENSOR_RETRY_MS={SENSOR_RETRY_MS}",
+                   f"-DWAKE_RETRY_MS={WAKE_RETRY_MS}",
                    *(["-DENABLE_CURVES"] if curves else []),
                    *os.environ.get("CFLAGS", "").split(),
                    SOURCE, STUBS, "-o", binary]
@@ -88,6 +90,7 @@ class Daemon:
         self._plug_count = 0
         self._fail_order = 0
         self._chips_order = 0
+        self._slept = 0
         os.mkdir(os.path.join(self.dir, "stub"))
         test.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         test.addCleanup(self.kill)
@@ -136,6 +139,11 @@ class Daemon:
     def break_libsensors(self, broken=True):
         """Make initialising libsensors fail, as with a faulty configuration file."""
         self._stub("libsensors", int(broken))
+
+    def sleep(self, ms=3600 * 1000):
+        """The computer has slept and is awake again. The daemon only sees the clocks."""
+        self._slept += ms
+        self._stub("slept", self._slept)
 
     def searches(self):
         """The time in ms of every search for a sensor."""

@@ -150,6 +150,13 @@ one every 30 seconds, so a kernel module that is loaded later is found. Everythi
 keeps working, and normal operation returns by itself. The journal gets one line when
 the readings are lost and one when they are back.
 
+### After sleep
+
+When the computer wakes up, the daemon applies the active mode or profile again within
+2 seconds, because the cooler may have lost it. If the cooler isn't back yet, the daemon
+tries again every 2 seconds for the first 30 seconds, then every 10 seconds as usual. The
+journal gets one line per wake-up.
+
 ### Custom profiles (experimental)
 
 Custom profiles are refused unless the daemon is built with `-DENABLE_CURVES`. The
@@ -168,6 +175,13 @@ coreliquidctl raw PROFILE quiet \
     30:30,40:40,50:50,60:60,70:75,75:85,80:100 \
     30:60,40:70,50:75,60:85,70:100,75:100,80:100
 ```
+
+So that the fans don't surge with every short temperature spike, a profile passes a rise
+on at once but cools down by at most 1 °C every 2 seconds. This also applies when a lost
+CPU sensor is back: coming down from the assumed 100 °C can take around two minutes.
+`STATUS` always shows the real temperature, and built-in modes always get it. The
+cooldown starts over from the real temperature after sleep, and when you switch to a
+profile from a built-in mode.
 
 `STATUS` reports mode 3 while a profile is active. `MODE 3` itself is refused: a
 profile is only entered with `PROFILE`.
@@ -316,5 +330,5 @@ python3 -m unittest discover -s tests
 
 They need no cooler, and are safe to run next to an installed daemon. The daemon's
 tests compile the real source against a simulated cooler and CPU sensor
-(`tests/stub_devices.c`) instead of hidapi and libsensors, so they do need gcc and
+(`tests/stub_devices.c`) instead of hidapi and libsensors, with simulated sleep, so they do need gcc and
 the headers of both libraries.

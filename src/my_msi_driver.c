@@ -45,6 +45,14 @@
 #ifndef AIO_RETRY_MS
 #define AIO_RETRY_MS  10000
 #endif
+// The AIO can take a moment to come back after the system slept. For this long, it
+// is tried again every cycle.
+#ifndef WAKE_RETRY_MS
+#define WAKE_RETRY_MS 30000
+#endif
+// The clocks differing by this much more than before means that the system slept.
+// They aren't read at the same instant, so a tiny difference means nothing.
+#define MIN_SLEEP_MS  500
 
 // Shortest time between two searches for a CPU temperature sensor
 #ifndef SENSOR_RETRY_MS
@@ -58,6 +66,9 @@
 #define MAX_CPU_TEMP  150
 // What the AIO is told while the CPU temperature is unknown
 #define UNKNOWN_CPU_TEMP 100
+// How many degrees a custom profile cools down by per cycle, so that the fans
+// don't surge with every short temperature spike
+#define COOLDOWN_STEP 1
 
 // What must survive a restart
 #ifndef STATE_DIR
@@ -142,6 +153,10 @@ Choice current = { .mode = SMART, .last_builtin = -1 };
 // The CPU temperature, or 0 while it is unknown. Never send it to the AIO
 // directly, that is what cooler_temperature() is for.
 int current_temp = 0;
+// What the AIO is told, or 0 before the first reading. Only
+// update_cooler_temperature() lets it fall slowly.
+int cooler_temp = 0;
+long next_cooldown = 0;
 // Last speeds read from the AIO, in the order of the status report
 int rpm_valid = 0;
 int rpm_fan1, rpm_fan2, rpm_fan3, rpm_waterblock, rpm_pump;
@@ -152,6 +167,10 @@ hid_device *aio = NULL;
 // What clients are told: whether the AIO runs the current choice and takes writes
 int aio_connected = 0;
 long next_aio_retry = 0;
+long quick_retries_until = 0;
+
+// Time the system had spent asleep when the AIO last got the current choice for it
+long handled_sleep = 0;
 
 // The CPU temperature sensor, or NULL. Both belong to libsensors, and every
 // search replaces them.
@@ -181,6 +200,29 @@ long now_ms(void)
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/**
+ * How long the system has slept since it was started, in milliseconds. Only
+ * CLOCK_BOOTTIME goes on during sleep. It is read first: a delay between the two
+ * can then only hide a sleep until the next call, not make one up.
+ */
+long slept_ms(void)
+{
+    struct timespec ts;
+    long since_boot;
+
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    since_boot = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    return since_boot - now_ms();
+}
+
+/**
+ * \return 1 if the system slept and restore_after_sleep() hasn't run since
+ */
+int has_slept(void)
+{
+    return slept_ms() - handled_sleep >= MIN_SLEEP_MS;
 }
 
 /**
@@ -508,12 +550,43 @@ int apply_choice(const Choice *choice)
 }
 
 /**
- * The temperature to send to the AIO. Without a known one, assume the worst: too
- * loud is better than too hot.
+ * The CPU temperature to act on. Without a known one, assume the worst: too loud
+ * is better than too hot.
+ */
+int assumed_temperature(void)
+{
+    return (current_temp > 0) ? current_temp : UNKNOWN_CPU_TEMP;
+}
+
+/**
+ * The temperature to send to the AIO. Asking for it doesn't change it, so it can
+ * be sent as often as needed.
  */
 int cooler_temperature(void)
 {
-    return (current_temp > 0) ? current_temp : UNKNOWN_CPU_TEMP;
+    return (cooler_temp > 0) ? cooler_temp : assumed_temperature();
+}
+
+/**
+ * Follow the CPU temperature, once per cycle. A custom profile gets every rise at
+ * once but cools down slowly, also from the assumed temperature once a lost sensor
+ * is back. Built-in modes always get the real temperature.
+ */
+void update_cooler_temperature(void)
+{
+    int target = assumed_temperature();
+
+    if ((current.mode != CUSTOMIZE) || (cooler_temp == 0) || (target >= cooler_temp)) {
+        cooler_temp = target;
+        return;
+    }
+    // A reload cuts a cycle short, which must not speed up the cooldown
+    if (now_ms() < next_cooldown)
+        return;
+    next_cooldown = now_ms() + CYCLE_MS;
+    cooler_temp -= COOLDOWN_STEP;
+    if (cooler_temp < target)
+        cooler_temp = target;
 }
 
 /**
@@ -523,7 +596,9 @@ int cooler_temperature(void)
  */
 int aio_connect(void)
 {
-    next_aio_retry = now_ms() + AIO_RETRY_MS;
+    long now = now_ms();
+
+    next_aio_retry = now + ((now < quick_retries_until) ? CYCLE_MS : AIO_RETRY_MS);
     aio_close();
     aio = hid_open(AIO_VID, AIO_PID, NULL);
     // Try every kind of report the loop sends. An AIO that refuses one of them
@@ -561,7 +636,25 @@ int change_choice(const Choice *choice)
         return -1;
     }
     current = *choice;
+    // A profile chosen before the next cycle must not resume an old cooldown
+    if (current.mode != CUSTOMIZE)
+        cooler_temp = assumed_temperature();
     return 0;
+}
+
+/**
+ * Give the AIO the current choice again after the system slept. It may have lost
+ * its settings without any write failing, or need to be opened again.
+ */
+void restore_after_sleep(void)
+{
+    fprintf(stderr, "The system woke up, applying the current mode again\n");
+    quick_retries_until = now_ms() + WAKE_RETRY_MS;
+    next_aio_retry = 0;
+    if (aio_connected)
+        apply_choice(&current);
+    // Only does something if the AIO was gone already, or is since that attempt
+    aio_retry();
 }
 
 /**
@@ -871,8 +964,13 @@ void control_poll(int listen_fd, int timeout_ms)
         pfd.fd = listen_fd;
         pfd.events = POLLIN;
         ret = poll(&pfd, 1, (int)remaining);
-        if (ret > 0)
+        if (ret > 0) {
+            // The AIO comes first after a sleep. The client is served right after,
+            // so its request can neither fail on a stale handle nor be overwritten.
+            if (has_slept())
+                break;
             control_serve(listen_fd);
+        }
         else if (ret == 0)
             break;
         else if (errno != EINTR) {
@@ -1055,13 +1153,25 @@ void read_cpu_temperature(void)
  */
 void monitor_cpu_temperature(int listen_fd)
 {
+    int woke_up;
+
     while (!stop) {
         // Serve control clients until the next reading
         control_poll(listen_fd, CYCLE_MS);
         if (stop)
             break;
-        daemon_housekeeping(listen_fd);
+        woke_up = has_slept();
+        if (woke_up) {
+            handled_sleep = slept_ms();
+            // The CPU may be far cooler by now, so start from the next reading
+            cooler_temp = 0;
+        }
+        // Before anything is applied, so that it comes with the new temperature
         read_cpu_temperature();
+        update_cooler_temperature();
+        if (woke_up)
+            restore_after_sleep();
+        daemon_housekeeping(listen_fd);
         push_temperature(cooler_temperature());
         read_fan_speeds();
     }
@@ -1203,8 +1313,11 @@ int main(int argc, char *argv[])
     if (start_daemon && (state_load(&saved, fan_mode) == 0))
         current = saved;
     if (start_daemon) {
+        // Sleep before this doesn't matter, everything is about to be applied
+        handled_sleep = slept_ms();
         // Before the AIO, which would otherwise be told that the CPU is hot
         read_cpu_temperature();
+        update_cooler_temperature();
         // Clients can only be told what is wrong if the daemon runs regardless
         if (aio_connect() != 0)
             fprintf(stderr, "Cannot reach the AIO device, trying again every %d s. "

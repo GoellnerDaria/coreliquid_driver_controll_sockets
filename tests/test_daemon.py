@@ -14,8 +14,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 
-from daemon_harness import (ANY_REPORT, CPU_REPORT, DUTY_REPORT, RETRY_MS,  # noqa: E402
-                            SENSOR_RETRY_MS, SPEED_REPORT, TEMP_REPORT, Daemon, build, wait_until)
+from daemon_harness import (ANY_REPORT, CPU_REPORT, CYCLE_MS, DUTY_REPORT,  # noqa: E402
+                            RETRY_MS, SENSOR_RETRY_MS, SPEED_REPORT, TEMP_REPORT, WAKE_RETRY_MS,
+                            Daemon, build, wait_until)
 
 RADIATOR = "30:25,40:35,50:45,60:60,70:75,75:85,80:100"
 WATERBLOCK = "31:30,41:40,51:50,61:60,71:75,76:85,81:100"
@@ -41,6 +42,15 @@ NIGHT_TEMPS = (bytes([0xD0, 0x41]) + block(3, 30, 40, 50, 60, 70, 75, 80) * 3 +
 def modes_sent(daemon):
     """The mode byte of every accepted mode or duty report."""
     return [report[2] for report in daemon.reports(DUTY_REPORT)]
+
+
+def temperatures_sent(daemon):
+    """Every CPU temperature the cooler was told."""
+    return [report[4] | report[5] << 8 for report in daemon.reports(CPU_REPORT)]
+
+
+def without_repeats(values):
+    return [value for i, value in enumerate(values) if i == 0 or value != values[i - 1]]
 
 
 class DaemonTest(unittest.TestCase):
@@ -662,9 +672,6 @@ class SensorTest(DaemonTest):
         return wait_until(lambda: f"sensor={value}" in daemon.ask("STATUS") and
                           daemon.ask("STATUS"), f"sensor never became {value}")
 
-    def temperatures(self, daemon):
-        return [report[4] | report[5] << 8 for report in daemon.reports(CPU_REPORT)]
-
     def test_three_failed_readings_in_a_row_mean_hot(self):
         # None is an error, the others are readings that can't be true
         for reading in (None, "nan", "inf", -20, 0, 200):
@@ -672,9 +679,9 @@ class SensorTest(DaemonTest):
                 daemon = self.daemon()
                 daemon.set_temperature(reading)
                 self.assertEqual(self.wait_for_sensor(daemon, 0), "OK mode=1 temp=0 aio=1 sensor=0")
-                wait_until(lambda: self.temperatures(daemon)[-2:] == [100, 100])
+                wait_until(lambda: temperatures_sent(daemon)[-2:] == [100, 100])
                 # The last good value bridges the first two failures, nothing else is sent
-                self.assertEqual(set(self.temperatures(daemon)), {45, 100})
+                self.assertEqual(set(temperatures_sent(daemon)), {45, 100})
 
     def test_the_first_two_failures_keep_the_last_reading(self):
         daemon = self.daemon()
@@ -698,7 +705,7 @@ class SensorTest(DaemonTest):
             daemon.set_temperature(46)
             daemon.wait_cycles(2)
             self.assertIn("temp=46 aio=1 sensor=1", daemon.ask("STATUS"))
-        self.assertNotIn(100, self.temperatures(daemon))
+        self.assertNotIn(100, temperatures_sent(daemon))
         self.assertEqual(daemon.log(), logged)
 
     def test_normal_operation_returns_with_the_readings(self):
@@ -709,7 +716,7 @@ class SensorTest(DaemonTest):
             daemon.set_temperature(degrees)
             self.assertEqual(self.wait_for_sensor(daemon, 1),
                              f"OK mode=1 temp={degrees} aio=1 sensor=1")
-            wait_until(lambda: self.temperatures(daemon)[-1] == degrees)
+            wait_until(lambda: temperatures_sent(daemon)[-1] == degrees)
         self.assertEqual(daemon.log().count("Cannot read the CPU temperature"), 2)
         self.assertEqual(daemon.log().count("is readable again"), 2)
 
@@ -732,7 +739,7 @@ class SensorTest(DaemonTest):
                                                        "fan1=1180 fan2=0 fan3=0 wbfan=589")
                 self.assertEqual(daemon.ask("MODE 2"), "OK")
                 self.assertEqual(daemon.ask(NIGHT), "OK")
-                self.assertEqual(set(self.temperatures(daemon)), {100})
+                self.assertEqual(set(temperatures_sent(daemon)), {100})
                 self.assertIn("No supported CPU temperature sensor", daemon.log())
                 daemon.set_chips("nvme", "k10temp")
                 self.assertIn("temp=45 aio=1 sensor=1", self.wait_for_sensor(daemon, 1))
@@ -743,13 +750,13 @@ class SensorTest(DaemonTest):
         daemon.set_temperature(None)
         daemon.start("-M", "1")
         self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=0 aio=1 sensor=0")
-        self.assertEqual(set(self.temperatures(daemon)), {100})
+        self.assertEqual(set(temperatures_sent(daemon)), {100})
 
     def test_a_normal_start_never_claims_to_be_hot(self):
         daemon = Daemon(self, curves=True)
         daemon.write_state(f"mode=3\nbuiltin=2\nprofile={UUID} {RADIATOR} {WATERBLOCK} {PUMP}\n")
         daemon.start("-M", "1")
-        self.assertEqual(set(self.temperatures(daemon)), {45})
+        self.assertEqual(set(temperatures_sent(daemon)), {45})
 
     def test_searches_keep_their_pace_and_stay_quiet(self):
         for broken in (False, True):
@@ -791,28 +798,292 @@ class SensorTest(DaemonTest):
 
         daemon.plug_in()        # the cooler returns first, and is told it is hot
         wait_until(lambda: daemon.ask("STATUS") == "OK mode=1 temp=0 aio=1 sensor=0")
-        self.assertEqual(set(self.temperatures(daemon)), {100})
+        self.assertEqual(set(temperatures_sent(daemon)), {100})
 
         daemon.unplug()         # the sensor returns first
         wait_until(lambda: "aio=0" in daemon.ask("STATUS"))
         daemon.set_chips("k10temp")
         wait_until(lambda: daemon.ask("STATUS") == "OK mode=1 temp=45 aio=0 sensor=1")
-        sent = len(self.temperatures(daemon))
+        sent = len(temperatures_sent(daemon))
         daemon.plug_in()
         wait_until(lambda: daemon.ask("STATUS") == "OK mode=1 temp=45 aio=1 sensor=1")
-        self.assertEqual(set(self.temperatures(daemon)[sent:]), {45})
+        self.assertEqual(set(temperatures_sent(daemon)[sent:]), {45})
 
     def test_a_profile_applied_without_a_sensor_runs_hot(self):
         daemon = self.daemon()
         daemon.set_temperature(None)
         self.wait_for_sensor(daemon, 0)
-        sent = len(self.temperatures(daemon))
+        sent = len(temperatures_sent(daemon))
         self.assertEqual(daemon.ask(NIGHT), "OK")
-        self.assertEqual(set(self.temperatures(daemon)[sent:]), {100})
+        self.assertEqual(set(temperatures_sent(daemon)[sent:]), {100})
         self.assertIn(f"temp=0 aio=1 sensor=0 profile={UUID}", daemon.ask("STATUS"))
         self.assertEqual(daemon.stop(), 0)
         self.assertEqual(modes_sent(daemon)[-1], 5)
-        self.assertEqual(self.temperatures(daemon)[-1], 100)
+        self.assertEqual(temperatures_sent(daemon)[-1], 100)
+
+
+class SmoothingTest(DaemonTest):
+    """A custom profile cools down slowly, built-in modes get the real temperature."""
+
+    def wait_for_temperature(self, daemon, degrees):
+        wait_until(lambda: temperatures_sent(daemon)[-1] == degrees,
+                   f"the cooler was never told {degrees}")
+
+    def heated(self, degrees, request=NIGHT):
+        """A daemon that has told the cooler this temperature."""
+        daemon = self.daemon()
+        self.assertEqual(daemon.ask(request), "OK")
+        daemon.set_temperature(degrees)
+        self.wait_for_temperature(daemon, degrees)
+        return daemon
+
+    def test_a_profile_rises_at_once_and_falls_by_one_degree(self):
+        daemon = self.heated(60)
+        self.assertEqual(without_repeats(temperatures_sent(daemon)), [45, 60])
+        daemon.set_temperature(55)
+        self.wait_for_temperature(daemon, 55)
+        daemon.set_temperature(70)
+        self.wait_for_temperature(daemon, 70)
+        self.assertEqual(without_repeats(temperatures_sent(daemon)),
+                         [45, 60, 59, 58, 57, 56, 55, 70])
+
+    def test_a_rise_during_the_fall_is_passed_on_at_once(self):
+        daemon = self.heated(60)
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 57)
+        daemon.set_temperature(64)
+        self.wait_for_temperature(daemon, 64)
+        sent = without_repeats(temperatures_sent(daemon))
+        self.assertGreaterEqual(sent[-2], 54)       # it never got near 40
+
+    def test_built_in_modes_get_the_real_temperature(self):
+        daemon = self.heated(70, "MODE 2")
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 40)
+        self.assertEqual(without_repeats(temperatures_sent(daemon)), [45, 70, 40])
+
+    def test_status_reports_the_real_temperature(self):
+        daemon = self.heated(70)
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 68)
+        self.assertIn("temp=40 aio=1 sensor=1", daemon.ask("STATUS"))
+        self.assertGreater(temperatures_sent(daemon)[-1], 60)
+
+    def test_nothing_but_time_speeds_up_the_fall(self):
+        daemon = self.heated(70)
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 69)
+        while temperatures_sent(daemon)[-1] > 58:
+            for request in (NIGHT, "STATUS", OTHER):
+                self.assertTrue(daemon.ask(request).startswith("OK"))
+            daemon.reload()
+        sent = [(data[4], at) for _, data, at in daemon.attempts(CPU_REPORT)]
+        values = without_repeats([value for value, _ in sent])
+        self.assertEqual(values[:14], [45, *range(70, 57, -1)])
+        started = next(at for value, at in sent if value == 69)
+        ended = next(at for value, at in sent if value == 58)
+        self.assertGreaterEqual(ended - started, 10 * CYCLE_MS)
+
+    def test_a_reconnect_neither_restarts_nor_speeds_up_the_fall(self):
+        daemon = self.heated(70)
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 68)
+        daemon.fail_writes(count=1)
+        wait_until(lambda: len(daemon.openings()) == 2 and "aio=1" in daemon.ask("STATUS"))
+        self.wait_for_temperature(daemon, 58)
+        sent = without_repeats(temperatures_sent(daemon))
+        self.assertLessEqual({earlier - later for earlier, later in zip(sent[1:], sent[2:])},
+                             {1, 2})        # 2 where the refused one is missing
+        self.assertEqual(sent[1], 70)
+
+    def test_a_profile_starts_from_the_real_temperature(self):
+        daemon = self.heated(70)
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 68)
+        daemon.ask("MODE 2")
+        self.wait_for_temperature(daemon, 40)
+        daemon.ask(NIGHT)
+        daemon.wait_cycles()
+        sent = without_repeats(temperatures_sent(daemon))
+        self.assertEqual(sent[-1], 40)
+        self.assertGreater(sent[-2], 60)
+
+    def test_a_short_visit_to_a_built_in_mode_ends_the_fall(self):
+        daemon = self.heated(70)
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 68)
+        # Both changes usually fit between two cycles
+        daemon.ask("MODE 2")
+        daemon.ask(NIGHT)
+        self.assertEqual(temperatures_sent(daemon)[-1], 40)
+        daemon.wait_cycles(3)
+        sent = temperatures_sent(daemon)
+        self.assertEqual(set(sent[sent.index(40):]), {40})
+
+    def test_a_refused_built_in_mode_leaves_the_fall_alone(self):
+        daemon = self.heated(70)
+        daemon.set_temperature(40)
+        self.wait_for_temperature(daemon, 68)
+        daemon.fail_writes(DUTY_REPORT, count=1)
+        self.assertEqual(daemon.ask("MODE 2"), "ERR cooler not connected")
+        wait_until(lambda: "aio=1" in daemon.ask("STATUS"))
+        self.assertGreater(temperatures_sent(daemon)[-1], 55)
+
+    def test_a_lost_sensor_means_hot_at_once_and_cools_down_slowly(self):
+        daemon = self.heated(50)
+        daemon.set_temperature(None)
+        self.wait_for_temperature(daemon, 100)
+        daemon.set_temperature(50)
+        self.wait_for_temperature(daemon, 95)
+        self.assertEqual(without_repeats(temperatures_sent(daemon)),
+                         [45, 50, 100, 99, 98, 97, 96, 95])
+        self.assertIn("temp=50 aio=1 sensor=1", daemon.ask("STATUS"))
+
+
+class SleepTest(DaemonTest):
+    """The cooler may have lost its settings in sleep without any write failing."""
+
+    def wait_for_duties(self, daemon, count):
+        wait_until(lambda: len(daemon.reports(DUTY_REPORT)) >= count, "nothing was applied again")
+
+    def test_the_choice_is_applied_again_after_every_sleep(self):
+        for request in (NIGHT, "MODE 2"):
+            with self.subTest(request[:7]):
+                daemon = self.daemon()
+                daemon.ask(request)
+                status = daemon.ask("STATUS")
+                duties = daemon.reports(DUTY_REPORT)[-1]
+                temps = daemon.reports(TEMP_REPORT)[-1]
+                for ms in (3600 * 1000, 1000):
+                    sent = len(daemon.reports(DUTY_REPORT))
+                    daemon.sleep(ms)
+                    self.wait_for_duties(daemon, sent + 1)
+                    daemon.wait_cycles(3)
+                    self.assertEqual(daemon.reports(DUTY_REPORT)[sent:], [duties])
+                    self.assertEqual(daemon.reports(TEMP_REPORT)[-1], temps)
+                self.assertEqual(daemon.ask("STATUS"), status)
+                self.assertEqual(len(daemon.openings()), 1)
+                self.assertEqual(daemon.log().count("woke up"), 2)
+
+    def test_awake_time_and_clock_jitter_are_not_sleep(self):
+        daemon = self.daemon()
+        daemon.ask(NIGHT)
+        before = daemon.attempts(DUTY_REPORT)
+        for ms in (50, -50, 100, -100):
+            daemon.sleep(ms)
+            daemon.wait_cycles(2)
+        self.assertEqual(daemon.attempts(DUTY_REPORT), before)
+
+    def test_the_cooldown_from_before_the_sleep_is_dropped(self):
+        for degrees in (35, 80):
+            with self.subTest(degrees):
+                daemon = self.daemon()
+                daemon.ask(NIGHT)
+                daemon.set_temperature(70)
+                wait_until(lambda: temperatures_sent(daemon)[-1] == 70)
+                daemon.set_temperature(40)
+                wait_until(lambda: temperatures_sent(daemon)[-1] == 68)
+                daemon.set_temperature(degrees)
+                daemon.sleep()
+                wait_until(lambda: temperatures_sent(daemon)[-1] == degrees)
+                sent = without_repeats(temperatures_sent(daemon))
+                self.assertGreater(sent[-2], 60)
+                # The curves come with the new temperature, not with the old one
+                daemon.wait_cycles()
+                reports = daemon.reports()
+                last = max(i for i, data in enumerate(reports) if data[1] == TEMP_REPORT)
+                self.assertEqual(reports[last + 1][4], degrees)
+
+    def test_a_stale_handle_is_replaced_without_waiting(self):
+        for request in (NIGHT, "MODE 2"):
+            with self.subTest(request[:7]):
+                daemon = self.daemon()
+                daemon.ask(request)
+                duties = daemon.reports(DUTY_REPORT)[-1]
+                sent = len(daemon.reports(DUTY_REPORT))
+                daemon.plug_in()        # another device now, as after a new enumeration
+                daemon.sleep()
+                # The first request already finds everything in place
+                self.assertIn("aio=1", daemon.ask("STATUS"))
+                self.assertEqual(daemon.reports(DUTY_REPORT)[sent:], [duties])
+                self.assertEqual(daemon.open_handles(), 1)
+
+    def test_an_apply_that_fails_after_waking_is_repeated(self):
+        for report in (DUTY_REPORT, TEMP_REPORT, CPU_REPORT):
+            for count in (1, 3):
+                with self.subTest(f"{report:x}", count=count):
+                    daemon = self.daemon()
+                    daemon.ask(NIGHT)
+                    daemon.fail_writes(report, count=count)
+                    daemon.sleep()
+                    wait_until(lambda: len([1 for ok, _, _ in daemon.attempts(report) if not ok])
+                               == count)
+                    wait_until(lambda: "aio=1" in daemon.ask("STATUS"))
+                    self.assertEqual(daemon.reports(DUTY_REPORT)[-1], NIGHT_DUTIES)
+                    self.assertEqual(daemon.reports(TEMP_REPORT)[-1], NIGHT_TEMPS)
+
+    def test_a_cooler_that_is_back_later_is_found_quickly(self):
+        daemon = self.daemon()
+        daemon.ask(NIGHT)
+        daemon.unplug()
+        daemon.sleep()
+        wait_until(lambda: len(daemon.openings()) >= 4)
+        times = [at for _, at in daemon.openings()[1:]]
+        for earlier, later in zip(times, times[1:]):
+            self.assertGreaterEqual(later - earlier, CYCLE_MS / 2)
+            self.assertLess(later - earlier, RETRY_MS)
+        sent = len(daemon.reports(DUTY_REPORT))
+        daemon.plug_in()
+        wait_until(lambda: "aio=1" in daemon.ask("STATUS"))
+        self.assertEqual(daemon.reports(DUTY_REPORT)[sent:], [NIGHT_DUTIES])
+        self.assertEqual(daemon.log().count("Lost the AIO"), 1)
+
+    def test_a_cooler_that_stays_away_is_tried_at_the_usual_pace_again(self):
+        daemon = self.daemon()
+        daemon.unplug()
+        daemon.sleep()
+        wait_until(lambda: len(daemon.openings()) >= 2)
+        time.sleep((WAKE_RETRY_MS + RETRY_MS) / 1000)
+        start = len(daemon.openings())
+        wait_until(lambda: len(daemon.openings()) >= start + 2)
+        times = [at for _, at in daemon.openings()[start - 1:]]
+        for earlier, later in zip(times, times[1:]):
+            self.assertGreaterEqual(later - earlier, RETRY_MS - CYCLE_MS / 2)
+
+    def test_a_cooler_lost_before_the_sleep_is_tried_at_once(self):
+        daemon = self.daemon()
+        daemon.unplug()
+        wait_until(lambda: "aio=0" in daemon.ask("STATUS") and not daemon.openings()[-1][0])
+        daemon.plug_in()
+        daemon.sleep()
+        self.assertIn("aio=1", daemon.ask("STATUS"))
+
+    def test_a_request_around_the_wake_is_never_overwritten(self):
+        for stale in (False, True):
+            for _ in range(5):
+                with self.subTest(stale=stale):
+                    daemon = self.daemon()
+                    daemon.ask(NIGHT)
+                    if stale:
+                        daemon.plug_in()
+                    daemon.sleep()
+                    self.assertEqual(daemon.ask("MODE 2"), "OK")
+                    daemon.wait_cycles(3)
+                    self.assertEqual(modes_sent(daemon)[-1], 2)
+                    self.assertIn("mode=2 ", daemon.ask("STATUS"))
+                    sent = modes_sent(daemon)
+                    self.assertNotIn(3, sent[sent.index(2):])
+
+    def test_a_reload_around_the_wake_is_applied(self):
+        daemon = self.daemon()
+        daemon.ask(NIGHT)
+        daemon.write_state("mode=0\nbuiltin=0\nprofile=\n")
+        daemon.plug_in()
+        daemon.sleep()
+        daemon.reload()
+        wait_until(lambda: "mode=0 " in daemon.ask("STATUS"))
+        daemon.wait_cycles(3)
+        self.assertEqual(modes_sent(daemon)[-1], 0)
 
 
 if __name__ == "__main__":
