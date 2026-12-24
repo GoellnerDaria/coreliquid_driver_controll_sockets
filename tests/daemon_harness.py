@@ -7,7 +7,7 @@ reach the installed daemon's socket nor its saved state.
 
     daemon = Daemon(self, curves=True)
     daemon.start("-M", "1")
-    daemon.ask("STATUS")            -> "OK mode=1 temp=45"
+    daemon.ask("STATUS")            -> "OK mode=1 temp=45 aio=1"
     daemon.reports(MODE_REPORT)     -> what the cooler was sent
 """
 import atexit
@@ -31,6 +31,7 @@ CPU_REPORT = 0x85       # the CPU temperature
 ANY_REPORT = 0
 
 CYCLE_MS = 100          # instead of 2 s between two sensor readings
+RETRY_MS = 500          # instead of 10 s between two attempts to open the cooler
 PATIENCE = 5.0
 
 _build_dir = None
@@ -47,6 +48,7 @@ def build(curves=False):
         binary = os.path.join(_build_dir, "daemon-curves" if curves else "daemon")
         command = [os.environ.get("CC", "gcc"), "-Wall", "-Wextra", "-Werror", "-g",
                    '-DCONTROL_DIR="run"', '-DSTATE_DIR="state"', f"-DCYCLE_MS={CYCLE_MS}",
+                   f"-DAIO_RETRY_MS={RETRY_MS}",
                    *(["-DENABLE_CURVES"] if curves else []),
                    *os.environ.get("CFLAGS", "").split(),
                    SOURCE, STUBS, "-o", binary]
@@ -133,17 +135,29 @@ class Daemon:
 
     def attempts(self, report=ANY_REPORT):
         """Every write tried so far, as (accepted, bytes, time in ms)."""
-        try:
-            with open(os.path.join(self.dir, "stub", "reports")) as f:
-                lines = [line.split() for line in f if line.endswith("\n")]
-        except FileNotFoundError:
-            return []
-        tried = [(result == "ok", bytes.fromhex(data), int(at)) for at, result, data in lines]
+        tried = [(result == "ok", bytes.fromhex(data), int(at))
+                 for at, result, data in self._logged("reports")]
         return [entry for entry in tried if report in (ANY_REPORT, entry[1][1])]
 
     def reports(self, report=ANY_REPORT):
         """The reports the cooler has taken, oldest first."""
         return [data for accepted, data, _ in self.attempts(report) if accepted]
+
+    def openings(self):
+        """Every attempt to open the cooler so far, as (found, time in ms)."""
+        return [(event == "open", int(at)) for at, event in self._logged("handles")
+                if event != "close"]
+
+    def open_handles(self):
+        events = [event for _, event in self._logged("handles")]
+        return events.count("open") - events.count("close")
+
+    def _logged(self, name):
+        try:
+            with open(os.path.join(self.dir, "stub", name)) as f:
+                return [line.split() for line in f if line.endswith("\n")]
+        except FileNotFoundError:
+            return []
 
     # --- The process ---
 
@@ -189,8 +203,8 @@ class Daemon:
 
     def wait_cycles(self, count=2):
         """Wait until the daemon has been round its temperature loop."""
-        start = len(self.attempts(SPEED_REPORT))
-        wait_until(lambda: len(self.attempts(SPEED_REPORT)) >= start + count,
+        start = len(self._logged("readings"))
+        wait_until(lambda: len(self._logged("readings")) >= start + count,
                    "the temperature loop has stopped")
 
     # --- The socket ---

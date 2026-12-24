@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 
-from daemon_harness import TESTS, Daemon  # noqa: E402
+from daemon_harness import TESTS, Daemon, wait_until  # noqa: E402
 
 PROFILE = "PROFILE night {0} {0} {0}".format("30:60,40:70,50:75,60:85,70:100,75:100,80:100")
 
@@ -41,6 +41,15 @@ class CoreliquidctlTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("mode: game (2)", result.stdout)
         self.assertIn("could not be saved", result.stderr)
+
+    def test_a_disconnected_cooler_is_pointed_out(self):
+        self.daemon.unplug()
+        wait_until(lambda: "aio=0" in self.daemon.ask("STATUS"))
+        result = self.run_ctl("status")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout,
+                         "mode: balance (1)\ntemp: 45 C\n"
+                         "cooler: not connected, check its USB cable (the daemon keeps retrying)\n")
 
     def test_a_refusal_is_an_error(self):
         self.daemon.fail_writes()

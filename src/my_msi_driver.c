@@ -38,6 +38,13 @@
 #define CYCLE_MS      2000
 #endif
 
+#define AIO_VID       0x0db0
+#define AIO_PID       0x6a05
+// Shortest time between two attempts to open an AIO that is gone
+#ifndef AIO_RETRY_MS
+#define AIO_RETRY_MS  10000
+#endif
+
 // What must survive a restart
 #ifndef STATE_DIR
 #define STATE_DIR     "/var/lib/coreliquid"
@@ -123,9 +130,12 @@ int current_temp = 0;
 int rpm_valid = 0;
 int rpm_fan1, rpm_fan2, rpm_fan3, rpm_waterblock, rpm_pump;
 
-// Set while the AIO may hold only part of the current choice, because a write
-// failed halfway and couldn't be undone
-int reapply_pending = 0;
+// The AIO device, or NULL. A handle never works again once the device was
+// unplugged, so aio_write() closes it and aio_connect() opens a new one.
+hid_device *aio = NULL;
+// What clients are told: whether the AIO runs the current choice and takes writes
+int aio_connected = 0;
+long next_aio_retry = 0;
 
 // The state file's content, or empty if it holds nothing usable
 char saved_state[STATE_SIZE] = "";
@@ -133,9 +143,10 @@ char saved_state[STATE_SIZE] = "";
 int group_applied = 0;
 long next_group_retry = 0;
 
-int set_fan_mode(hid_device *handle, int fan_mode);
-int apply_curves(hid_device *handle, const Profile *profile);
-int push_temperature(hid_device *handle, int itemp);
+int set_fan_mode(int fan_mode);
+int apply_curves(const Profile *profile);
+int push_temperature(int itemp);
+int read_fan_speeds(void);
 
 /**
  * Current value of the monotonic clock, in milliseconds.
@@ -429,15 +440,76 @@ int state_save(void)
 }
 
 /**
+ * Close the AIO device, if it is open.
+ */
+void aio_close(void)
+{
+    if (aio != NULL)
+        hid_close(aio);
+    aio = NULL;
+    rpm_valid = 0;
+}
+
+/**
+ * Send a report to the AIO. All of them go through here: one that isn't taken
+ * means the AIO is gone, until aio_connect() gets it back.
+ *
+ * \param report the 65 bytes to send
+ * \return 0 on success, -1 if the AIO is gone
+ */
+int aio_write(const unsigned char *report)
+{
+    if (aio == NULL)
+        return -1;
+    if (hid_write(aio, report, 65) >= 0)
+        return 0;
+    aio_close();
+    if (aio_connected)
+        fprintf(stderr, "Lost the AIO device, trying to get it back every %d s\n",
+                AIO_RETRY_MS / 1000);
+    aio_connected = 0;
+    return -1;
+}
+
+/**
  * Send a choice to the AIO.
  *
  * \return 0 on success, -1 if the AIO didn't take all of it
  */
-int apply_choice(hid_device *handle, const Choice *choice)
+int apply_choice(const Choice *choice)
 {
     if (choice->mode == CUSTOMIZE)
-        return apply_curves(handle, &choice->profile);
-    return set_fan_mode(handle, choice->mode);
+        return apply_curves(&choice->profile);
+    return set_fan_mode(choice->mode);
+}
+
+/**
+ * Open the AIO and give it the current choice.
+ *
+ * \return 0 on success, -1 if it is absent or doesn't take everything
+ */
+int aio_connect(void)
+{
+    next_aio_retry = now_ms() + AIO_RETRY_MS;
+    aio_close();
+    aio = hid_open(AIO_VID, AIO_PID, NULL);
+    // Try every kind of report the loop sends. An AIO that refuses one of them
+    // would otherwise be lost again right after each attempt.
+    if ((apply_choice(&current) != 0) ||
+        ((current_temp > 0) && (push_temperature(current_temp) != 0)) ||
+        (read_fan_speeds() != 0))
+        return -1;
+    aio_connected = 1;
+    return 0;
+}
+
+/**
+ * Try to get a lost AIO back, unless that was tried a moment ago.
+ */
+void aio_retry(void)
+{
+    if (!aio_connected && (now_ms() >= next_aio_retry) && (aio_connect() == 0))
+        fprintf(stderr, "The AIO device is back\n");
 }
 
 /**
@@ -445,16 +517,18 @@ int apply_choice(hid_device *handle, const Choice *choice)
  *
  * \return 0 on success, -1 if the previous choice stays current
  */
-int change_choice(hid_device *handle, const Choice *choice)
+int change_choice(const Choice *choice)
 {
-    if (apply_choice(handle, choice) != 0) {
+    if (!aio_connected)
+        return -1;
+    if (apply_choice(choice) != 0) {
         // Some of the reports may have got through. New duties at the old
-        // temperatures are nobody's choice, so put the previous one back.
-        reapply_pending = (apply_choice(handle, &current) != 0);
+        // temperatures are nobody's choice, so put the previous one back now
+        // if the AIO is still there.
+        aio_retry();
         return -1;
     }
     current = *choice;
-    reapply_pending = 0;
     return 0;
 }
 
@@ -525,14 +599,13 @@ int control_open(void)
 /**
  * Switch to another choice and save it, for the commands that do so.
  *
- * \param handle handle on the AIO device
  * \param choice the choice, already validated
  * \param answer buffer the answer is written to
  * \param answer_size size of the answer buffer
  */
-void control_change(hid_device *handle, const Choice *choice, char *answer, size_t answer_size)
+void control_change(const Choice *choice, char *answer, size_t answer_size)
 {
-    if (change_choice(handle, choice) != 0)
+    if (change_choice(choice) != 0)
         snprintf(answer, answer_size, "ERR cooler not connected\n");
     else if (state_save() != 0)
         snprintf(answer, answer_size, "OK saved=0\n");
@@ -543,12 +616,11 @@ void control_change(hid_device *handle, const Choice *choice, char *answer, size
 /**
  * Execute a MODE command.
  *
- * \param handle handle on the AIO device
  * \param args the command, after its keyword
  * \param answer buffer the answer is written to
  * \param answer_size size of the answer buffer
  */
-void control_set_mode(hid_device *handle, const char *args, char *answer, size_t answer_size)
+void control_set_mode(const char *args, char *answer, size_t answer_size)
 {
     Choice next = current;
     int mode = parse_number(&args);
@@ -562,18 +634,17 @@ void control_set_mode(hid_device *handle, const char *args, char *answer, size_t
         return;
     }
     next.mode = next.last_builtin = mode;
-    control_change(handle, &next, answer, answer_size);
+    control_change(&next, answer, answer_size);
 }
 
 /**
  * Execute a PROFILE command.
  *
- * \param handle handle on the AIO device
  * \param args the command, after its keyword
  * \param answer buffer the answer is written to
  * \param answer_size size of the answer buffer
  */
-void control_set_profile(hid_device *handle, const char *args, char *answer, size_t answer_size)
+void control_set_profile(const char *args, char *answer, size_t answer_size)
 {
     Choice next = current;
     char reason[128];
@@ -587,7 +658,7 @@ void control_set_profile(hid_device *handle, const char *args, char *answer, siz
         return;
     }
     next.mode = CUSTOMIZE;
-    control_change(handle, &next, answer, answer_size);
+    control_change(&next, answer, answer_size);
 }
 
 /**
@@ -618,23 +689,23 @@ void control_get_profile(char *answer, size_t answer_size)
 /**
  * Execute one control command and build the answer sent back to the client.
  *
- * \param handle handle on the AIO device
  * \param cmd the command line received from the client
  * \param answer buffer the answer is written to
  * \param answer_size size of the answer buffer
  */
-void control_execute(hid_device *handle, const char *cmd, char *answer, size_t answer_size)
+void control_execute(const char *cmd, char *answer, size_t answer_size)
 {
     size_t len;
 
     if (!strncmp(cmd, "MODE ", 5))
-        control_set_mode(handle, cmd + 5, answer, answer_size);
+        control_set_mode(cmd + 5, answer, answer_size);
     else if (!strcmp(cmd, "PROFILE") || !strncmp(cmd, "PROFILE ", 8))
-        control_set_profile(handle, cmd + ((cmd[7] == ' ') ? 8 : 7), answer, answer_size);
+        control_set_profile(cmd + ((cmd[7] == ' ') ? 8 : 7), answer, answer_size);
     else if (!strcmp(cmd, "GETPROFILE"))
         control_get_profile(answer, answer_size);
     else if (!strcmp(cmd, "STATUS")) {
-        len = snprintf(answer, answer_size, "OK mode=%d temp=%d", current.mode, current_temp);
+        len = snprintf(answer, answer_size, "OK mode=%d temp=%d aio=%d", current.mode, current_temp,
+                       aio_connected);
         if (current.mode == CUSTOMIZE)
             len += snprintf(answer + len, answer_size - len, " profile=%s", current.profile.id);
         if (rpm_valid)
@@ -715,9 +786,8 @@ const char *control_read_request(int fd, char *cmd)
  * Accept one client, answer its command, and hang up.
  *
  * \param listen_fd the listening control socket
- * \param handle handle on the AIO device
  */
-void control_serve(int listen_fd, hid_device *handle)
+void control_serve(int listen_fd)
 {
     int fd;
     char cmd[REQUEST_MAX + 1], answer[256] = "";
@@ -735,7 +805,7 @@ void control_serve(int listen_fd, hid_device *handle)
 
     problem = control_read_request(fd, cmd);
     if (problem == NULL)
-        control_execute(handle, cmd, answer, sizeof(answer));
+        control_execute(cmd, answer, sizeof(answer));
     else if (problem[0] != '\0')
         snprintf(answer, sizeof(answer), "ERR %s\n", problem);
     if (answer[0] != '\0')
@@ -748,10 +818,9 @@ void control_serve(int listen_fd, hid_device *handle)
  * plain sleep the temperature loop used to do between two reads.
  *
  * \param listen_fd the listening control socket, or -1 if there is none
- * \param handle handle on the AIO device
  * \param timeout_ms how long to wait before returning
  */
-void control_poll(int listen_fd, hid_device *handle, int timeout_ms)
+void control_poll(int listen_fd, int timeout_ms)
 {
     struct pollfd pfd;
     long deadline = now_ms() + timeout_ms;
@@ -771,7 +840,7 @@ void control_poll(int listen_fd, hid_device *handle, int timeout_ms)
         pfd.events = POLLIN;
         ret = poll(&pfd, 1, (int)remaining);
         if (ret > 0)
-            control_serve(listen_fd, handle);
+            control_serve(listen_fd);
         else if (ret == 0)
             break;
         else if (errno != EINTR) {
@@ -785,12 +854,11 @@ void control_poll(int listen_fd, hid_device *handle, int timeout_ms)
 }
 
 /**
- * Do what the signal handlers and the group retry have left pending.
+ * Do what the signal handlers have left pending, and the retries that are due.
  *
- * \param handle handle on the AIO device
  * \param listen_fd the listening control socket, or -1 if there is none
  */
-void daemon_housekeeping(hid_device *handle, int listen_fd)
+void daemon_housekeeping(int listen_fd)
 {
     Choice saved;
     char running[STATE_SIZE];
@@ -801,12 +869,11 @@ void daemon_housekeeping(hid_device *handle, int listen_fd)
         reload_requested = 0;
         if (state_load(&saved, current.mode) == 0) {
             state_format(&current, running);
-            if (strcmp(running, saved_state) && (change_choice(handle, &saved) != 0))
+            if (strcmp(running, saved_state) && (change_choice(&saved) != 0))
                 fprintf(stderr, "Cannot write the reloaded state to the AIO\n");
         }
     }
-    if (reapply_pending && (apply_choice(handle, &current) == 0))
-        reapply_pending = 0;
+    aio_retry();
     if ((listen_fd >= 0) && (reloading || (!group_applied && (now_ms() >= next_group_retry)))) {
         next_group_retry = now_ms() + GROUP_RETRY_MS;
         if ((control_apply_group() == 0) && !had_group)
@@ -819,40 +886,42 @@ void daemon_housekeeping(hid_device *handle, int listen_fd)
  * Read the fan and pump speeds back from the AIO. The speeds are forgotten when
  * the device doesn't answer, so that a stale reading is never reported.
  *
- * \param handle handle on the AIO device
+ * \return 0 on success, even without an answer, -1 if the AIO is gone
  */
-void read_fan_speeds(hid_device *handle)
+int read_fan_speeds(void)
 {
     unsigned char request[65], reply[65];
     int i;
 
+    if (aio == NULL)
+        return -1;
     // Earlier reports must not be mistaken for the answer
-    for (i = 0; (i < 32) && (hid_read_timeout(handle, reply, sizeof(reply), 0) > 0); i++)
+    for (i = 0; (i < 32) && (hid_read_timeout(aio, reply, sizeof(reply), 0) > 0); i++)
         ;
     rpm_valid = 0;
     memset(request, 0, sizeof(request));
     request[0] = 0xD0;
     request[1] = 0x31;
-    if (hid_write(handle, request, sizeof(request)) < 0)
-        return;
-    if ((hid_read_timeout(handle, reply, sizeof(reply), 100) < 12) || (reply[1] != 0x31))
-        return;
+    if (aio_write(request) != 0)
+        return -1;
+    if ((hid_read_timeout(aio, reply, sizeof(reply), 100) < 12) || (reply[1] != 0x31))
+        return 0;
     rpm_fan1 = reply[2] | (reply[3] << 8);
     rpm_fan2 = reply[4] | (reply[5] << 8);
     rpm_fan3 = reply[6] | (reply[7] << 8);
     rpm_waterblock = reply[8] | (reply[9] << 8);
     rpm_pump = reply[10] | (reply[11] << 8);
     rpm_valid = 1;
+    return 0;
 }
 
 /**
  * Monitor the CPU temperature and send it to the AIO.
  *
- * \param handle handle on the AIO device
  * \param listen_fd the listening control socket, or -1 if there is none
  * \return 0 if the daemon was asked to stop, -1 if it could not monitor anything
  */
-int monitor_cpu_temperature(hid_device *handle, int listen_fd)
+int monitor_cpu_temperature(int listen_fd)
 {
     int nr, ret;
     int sensor_found = 0;
@@ -891,12 +960,12 @@ int monitor_cpu_temperature(hid_device *handle, int listen_fd)
                                     if (ret == 0) {
                                         itemp = (int)temp;
                                         current_temp = itemp;
-                                        push_temperature(handle, itemp);
+                                        push_temperature(itemp);
                                     }
-                                    read_fan_speeds(handle);
+                                    read_fan_speeds();
                                     // Serve control clients until the next reading
-                                    control_poll(listen_fd, handle, CYCLE_MS);
-                                    daemon_housekeeping(handle, listen_fd);
+                                    control_poll(listen_fd, CYCLE_MS);
+                                    daemon_housekeeping(listen_fd);
                                 }
                             }
                         }
@@ -920,11 +989,10 @@ int monitor_cpu_temperature(hid_device *handle, int listen_fd)
 /**
  * Send the CPU temperature to the AIO (cmd 0x85).
  *
- * \param handle handle on the AIO device
  * \param itemp the temperature, in degrees
  * \return 0 on success, -1 if the AIO didn't take it
  */
-int push_temperature(hid_device *handle, int itemp)
+int push_temperature(int itemp)
 {
     unsigned char buf[65];
     // The AIO doesn't care about CPU frequency to adapt fan speed. Set it to a dummy value.
@@ -937,18 +1005,17 @@ int push_temperature(hid_device *handle, int itemp)
     buf[3] = (ifreq >> 8) & 0xFF;
     buf[4] = itemp & 0xFF;
     buf[5] = (itemp >> 8) & 0xFF;
-    return (hid_write(handle, buf, 65) < 0) ? -1 : 0;
+    return aio_write(buf);
 }
 
 /**
  * Send a profile's curves to the AIO: duties with cmd 0x40, temperatures
  * with cmd 0x41. Each zone takes eight bytes, the mode then seven values.
  *
- * \param handle handle on the AIO device
  * \param profile the profile
  * \return 0 on success, -1 if the AIO didn't take all of it
  */
-int apply_curves(hid_device *handle, const Profile *profile)
+int apply_curves(const Profile *profile)
 {
     unsigned char duties[65], temps[65];
     const Curve *curve;
@@ -968,22 +1035,21 @@ int apply_curves(hid_device *handle, const Profile *profile)
             temps[offset + 1 + i] = curve->temp[i];
         }
     }
-    if ((hid_write(handle, duties, 65) < 0) || (hid_write(handle, temps, 65) < 0))
+    if ((aio_write(duties) != 0) || (aio_write(temps) != 0))
         return -1;
     // The AIO only picks a duty when it is given a temperature. Without a
     // reading yet, assume the worst rather than leave the zones idle.
-    return push_temperature(handle, (current_temp > 0) ? current_temp : 100);
+    return push_temperature((current_temp > 0) ? current_temp : 100);
 }
 
 
 /**
  * Set the fan mode.
  * 
- * \param handle handle on the AIO device
  * \param fan_mode the choosen fan mode
  * \return 0 on success, -1 if the AIO didn't take all of it
  */
-int set_fan_mode(hid_device *handle, int fan_mode) 
+int set_fan_mode(int fan_mode) 
 {
     unsigned char buf[65];    
 
@@ -995,10 +1061,10 @@ int set_fan_mode(hid_device *handle, int fan_mode)
     buf[18] = fan_mode;
     buf[26] = fan_mode;
     buf[34] = fan_mode;
-    if (hid_write(handle, buf, 65) < 0)
+    if (aio_write(buf) != 0)
         return -1;
     buf[1] = 0x41;
-    return (hid_write(handle, buf, 65) < 0) ? -1 : 0;
+    return aio_write(buf);
 }
 
 /**
@@ -1030,7 +1096,6 @@ int main(int argc, char *argv[])
     int listen_fd = -1;
     int status = 0;
     Choice saved;
-    hid_device *handle = NULL;
 
     // Check options
     for (i = 1; i < argc; i++) {
@@ -1053,21 +1118,26 @@ int main(int argc, char *argv[])
     
     // Initialize the hidapi library
     hid_init();
-    // Open the device using the VID, PID
-    handle = hid_open(0x0db0, 0x6a05, NULL);
-    if (handle == NULL) {
-        fprintf(stderr, "Cannot open the AIO device. Is it plugged in, and do you have the rights?\n");
-        hid_exit();
-        exit(1);
-    }
     // For the daemon, -M is only the default: what the user last chose wins
     current.mode = fan_mode;
     if (start_daemon && (state_load(&saved, fan_mode) == 0))
         current = saved;
-    if (apply_choice(handle, &current) != 0) {
-        fprintf(stderr, "Cannot write to the AIO device\n");
-        reapply_pending = 1;
-        status = -1;
+    if (start_daemon) {
+        // Clients can only be told what is wrong if the daemon runs regardless
+        if (aio_connect() != 0)
+            fprintf(stderr, "Cannot reach the AIO device, trying again every %d s. "
+                            "Is it plugged in?\n", AIO_RETRY_MS / 1000);
+    }
+    else {
+        aio = hid_open(AIO_VID, AIO_PID, NULL);
+        if (aio == NULL) {
+            fprintf(stderr, "Cannot open the AIO device. Is it plugged in, and do you have the rights?\n");
+            status = -1;
+        }
+        else if (apply_choice(&current) != 0) {
+            fprintf(stderr, "Cannot write to the AIO device\n");
+            status = -1;
+        }
     }
     // Start daemon if requested
     if (start_daemon) {
@@ -1076,18 +1146,18 @@ int main(int argc, char *argv[])
         // A client hanging up mid-answer must not kill the daemon
         signal(SIGPIPE, SIG_IGN);
         listen_fd = control_open();
-        status = monitor_cpu_temperature(handle, listen_fd);
+        status = monitor_cpu_temperature(listen_fd);
         // Custom duties only follow temperatures this daemon pushes, so don't
         // leave them frozen once it is gone
         if (current.mode == CUSTOMIZE)
-            set_fan_mode(handle, SMART);
+            set_fan_mode(SMART);
         if (listen_fd >= 0) {
             close(listen_fd);
             unlink(CONTROL_SOCK);
         }
     }
     // Close the device
-    hid_close(handle);
+    aio_close();
     // Finalize the hidapi library
     hid_exit();
 

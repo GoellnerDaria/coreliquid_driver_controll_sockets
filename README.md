@@ -62,6 +62,10 @@ starts with **-M** until you choose a mode again. You can delete them.
 
 **startd** starts the driver daemon. This should rather be done through systemctl (see below).
 
+Without **startd**, the program fails with exit code 1 when there is no cooler. The
+daemon starts anyway and keeps looking for it, see
+[When the cooler is disconnected](#when-the-cooler-is-disconnected).
+
 ## Daemon
 If you want this program to run as a daemon on your system, just:
 
@@ -103,7 +107,7 @@ The protocol is one line of text per connection, ending with a newline and at mo
 | Command | Answer | Effect |
 | --- | --- | --- |
 | `MODE `*n* | `OK` | Sets the cooling mode, same values as **-M**, and keeps it across restarts. `OK saved=0` if it is active but couldn't be saved. |
-| `STATUS` | `OK mode=5 temp=42` | Current mode and last CPU temperature read, `profile=`*id* in mode 3, plus fan and pump speeds once the AIO has reported them |
+| `STATUS` | `OK mode=5 temp=42 aio=1` | Current mode and last CPU temperature read, `aio=0` while the cooler is disconnected, `profile=`*id* in mode 3, plus fan and pump speeds once the AIO has reported them |
 | `PING` | `OK` | Checks that the daemon is alive |
 | `CAPS` | `OK version=4 modes=0,1,2,4,5 persist=1 curves=0 rpm=1` | What this daemon supports |
 | `PROFILE `*id radiator waterblock pump* | `OK` | Applies a custom profile and keeps it like a mode, with `-DENABLE_CURVES` only |
@@ -116,6 +120,18 @@ A mode or profile that the cooler doesn't take is answered with
 applies it if it differs from what is running. If the
 `coreliquid` group is created after the daemon started, the socket picks it up
 within 30 seconds.
+
+### When the cooler is disconnected
+
+As soon as the cooler doesn't take a report, `STATUS` answers `aio=0` and leaves the
+speeds out. The daemon keeps reading the temperature and answering clients, and tries
+to open the cooler again: within one cycle at first, then every 10 seconds. Once the
+cooler has taken the active mode or profile again, `STATUS` answers `aio=1`. A cooler
+that is found but refuses reports stays at `aio=0`.
+
+Meanwhile `MODE` and `PROFILE` are refused with `ERR cooler not connected` and nothing
+is saved, so what was active before is what comes back. The journal gets one line when
+the cooler is lost and one when it is back, not one per attempt.
 
 ### Custom profiles (experimental)
 
@@ -223,7 +239,15 @@ coreliquidctl ping
 daemon alive
 ```
 
-While a custom profile is active, the status also has a line with its ID.
+While a custom profile is active, the status also has a line with its ID. While the
+cooler is disconnected, it ends with a line saying so:
+
+```bash
+coreliquidctl
+mode: game (2)
+temp: 41 C
+cooler: not connected, check its USB cable (the daemon keeps retrying)
+```
 
 Every mode has a one-letter alias, taken from the first letter of its name:
 

@@ -14,8 +14,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 
-from daemon_harness import (CPU_REPORT, DUTY_REPORT, TEMP_REPORT, Daemon,  # noqa: E402
-                            build, wait_until)
+from daemon_harness import (ANY_REPORT, CPU_REPORT, DUTY_REPORT, RETRY_MS,  # noqa: E402
+                            SPEED_REPORT, TEMP_REPORT, Daemon, build, wait_until)
 
 RADIATOR = "30:25,40:35,50:45,60:60,70:75,75:85,80:100"
 WATERBLOCK = "31:30,41:40,51:50,61:60,71:75,76:85,81:100"
@@ -72,12 +72,12 @@ class HarnessTest(DaemonTest):
 
     def test_temperature_and_speeds_follow_the_simulation(self):
         daemon = self.daemon()
-        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=45")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=45 aio=1")
         daemon.set_temperature(61)
         daemon.set_speeds(1180, 0, 0, 589, 1694)
         daemon.wait_cycles()
         self.assertEqual(daemon.ask("STATUS"),
-                         "OK mode=1 temp=61 pump=1694 fan1=1180 fan2=0 fan3=0 wbfan=589")
+                         "OK mode=1 temp=61 aio=1 pump=1694 fan1=1180 fan2=0 fan3=0 wbfan=589")
         self.assertEqual(daemon.reports(CPU_REPORT)[-1][4], 61)
 
 
@@ -98,9 +98,9 @@ class ProfileTest(DaemonTest):
     def test_status_names_the_active_profile(self):
         daemon = self.daemon()
         daemon.ask(NIGHT)
-        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 profile={UUID}")
+        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 aio=1 profile={UUID}")
         daemon.ask("MODE 2")
-        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45 aio=1")
 
     def test_getprofile_returns_what_was_sent(self):
         daemon = self.daemon()
@@ -129,7 +129,7 @@ class ProfileTest(DaemonTest):
             daemon.ask("GETPROFILE"),
             f"OK id={'x' * 36} radiator={longest} waterblock={longest} pump={longest}")
         self.assertEqual(daemon.ask("STATUS"),
-                         f"OK mode=3 temp=100 profile={'x' * 36} pump=65535 fan1=65535 "
+                         f"OK mode=3 temp=100 aio=1 profile={'x' * 36} pump=65535 fan1=65535 "
                          "fan2=65535 fan3=65535 wbfan=65535")
         self.assertLess(len(daemon.ask("GETPROFILE")) + 1, 256)
         daemon.restart("-M", "1")
@@ -230,7 +230,7 @@ class WithoutCurvesTest(DaemonTest):
         daemon = Daemon(self, curves=False)
         daemon.write_state(with_curves.saved_state())
         daemon.start("-M", "1")
-        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45 aio=1")
         self.assertNotIn(3, modes_sent(daemon))
 
 
@@ -327,7 +327,7 @@ class SavedStateTest(DaemonTest):
         daemon.ask(NIGHT)
         profile = daemon.ask("GETPROFILE")
         daemon.restart("-M", "1")
-        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 profile={UUID}")
+        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 aio=1 profile={UUID}")
         self.assertEqual(daemon.ask("GETPROFILE"), profile)
         self.assertEqual(daemon.reports(DUTY_REPORT)[-1], NIGHT_DUTIES)
         self.assertEqual(daemon.reports(TEMP_REPORT)[-1], NIGHT_TEMPS)
@@ -391,7 +391,7 @@ class SavedStateTest(DaemonTest):
                 daemon = Daemon(self, curves=True)
                 daemon.write_state(content)
                 daemon.start("-M", "4")
-                self.assertEqual(daemon.ask("STATUS"), "OK mode=4 temp=45")
+                self.assertEqual(daemon.ask("STATUS"), "OK mode=4 temp=45 aio=1")
                 self.assertEqual(daemon.ask("GETPROFILE"), "ERR no profile configured")
                 self.assertIn("Ignoring damaged", daemon.log())
                 self.assertEqual(daemon.ask("MODE 4"), "OK")
@@ -466,7 +466,8 @@ class CoolerFailureTest(DaemonTest):
             daemon.fail_writes()
             for request in ("MODE 0", NIGHT):
                 self.assertEqual(daemon.ask(request), "ERR cooler not connected")
-            self.assertEqual(self.snapshot(daemon)[:3], (status, profile, file))
+            self.assertEqual(self.snapshot(daemon)[:3],
+                             (status.replace("aio=1", "aio=0"), profile, file))
 
     def test_an_unplugged_cooler_refuses_changes(self):
         daemon = self.daemon()
@@ -491,23 +492,20 @@ class CoolerFailureTest(DaemonTest):
                 else:
                     self.fail("the write never failed")
                 self.assertIn(NIGHT_DUTIES, daemon.reports(DUTY_REPORT))
+                wait_until(lambda: "aio=1" in daemon.ask("STATUS"))
                 self.assertEqual(daemon.reports(DUTY_REPORT)[-1], duties)
                 self.assertEqual(daemon.reports(TEMP_REPORT)[-1], temps)
                 self.assertIn("profile=other", daemon.ask("STATUS"))
 
-    def test_undoing_is_retried_until_it_works(self):
+    def test_undoing_does_not_wait_for_the_next_retry(self):
         daemon = self.daemon()
-        daemon.ask("MODE 2")
-        daemon.fail_writes(TEMP_REPORT)
+        daemon.ask(OTHER)
+        duties = daemon.reports(DUTY_REPORT)[-1]
+        time.sleep(RETRY_MS / 1000)     # long since the last attempt to open the cooler
+        daemon.fail_writes(TEMP_REPORT, count=1)
         self.assertEqual(daemon.ask(NIGHT), "ERR cooler not connected")
-        daemon.wait_cycles()
-        daemon.accept_writes()
-        wait_until(lambda: daemon.reports(TEMP_REPORT)[-1][2] == 2
-                   and daemon.attempts(TEMP_REPORT)[-1][0])
-        self.assertEqual(modes_sent(daemon)[-1], 2)
-        settled = daemon.attempts(DUTY_REPORT)
-        daemon.wait_cycles()
-        self.assertEqual(daemon.attempts(DUTY_REPORT), settled)
+        self.assertEqual(daemon.reports(DUTY_REPORT)[-1], duties)
+        self.assertIn("aio=1 profile=other", daemon.ask("STATUS"))
 
     def test_setting_a_mode_once_reports_failure(self):
         daemon = Daemon(self)
@@ -515,6 +513,145 @@ class CoolerFailureTest(DaemonTest):
         self.assertEqual(modes_sent(daemon), [2])
         daemon.fail_writes()
         self.assertEqual(daemon.spawn("-M", "2").wait(5), 1)
+        daemon.accept_writes()
+        daemon.unplug()
+        self.assertEqual(daemon.spawn("-M", "2").wait(5), 1)
+        self.assertIn("Is it plugged in", daemon.log())
+        self.assertEqual(daemon.open_handles(), 0)
+
+
+class ReconnectTest(DaemonTest):
+    def wait_for_aio(self, daemon, value):
+        return wait_until(lambda: f"aio={value}" in daemon.ask("STATUS") and daemon.ask("STATUS"),
+                          f"aio never became {value}")
+
+    def test_a_failed_write_of_any_kind_is_noticed(self):
+        for report in (CPU_REPORT, SPEED_REPORT):
+            with self.subTest(f"{report:x}"):
+                daemon = self.daemon()
+                daemon.fail_writes(report)
+                self.wait_for_aio(daemon, 0)
+
+    def test_replugging_restores_the_choice(self):
+        for request, duties in ((NIGHT, NIGHT_DUTIES), ("MODE 2", None)):
+            with self.subTest(request[:7]):
+                daemon = self.daemon()
+                daemon.ask(request)
+                before = daemon.ask("STATUS")
+                duties = duties or daemon.reports(DUTY_REPORT)[-1]
+                daemon.unplug()
+                self.assertEqual(self.wait_for_aio(daemon, 0), before.replace("aio=1", "aio=0"))
+                sent = len(daemon.reports(DUTY_REPORT))
+                daemon.plug_in()
+                self.assertEqual(self.wait_for_aio(daemon, 1), before)
+                self.assertEqual(daemon.reports(DUTY_REPORT)[sent:], [duties])
+
+    def test_starts_without_a_cooler(self):
+        daemon = Daemon(self, curves=True)
+        daemon.unplug()
+        daemon.write_state(f"mode=3\nbuiltin=2\nprofile={UUID} {RADIATOR} {WATERBLOCK} {PUMP}\n")
+        daemon.start("-M", "1")
+        self.assertIn("mode=3 ", self.wait_for_aio(daemon, 0))
+        daemon.plug_in()
+        self.wait_for_aio(daemon, 1)
+        self.assertEqual(daemon.reports(DUTY_REPORT), [NIGHT_DUTIES])
+
+    def test_changes_are_refused_and_forgotten_while_disconnected(self):
+        daemon = self.daemon()
+        daemon.ask("MODE 2")
+        daemon.unplug()
+        self.wait_for_aio(daemon, 0)
+        before = self.snapshot(daemon)
+        for request in ("MODE 0", NIGHT):
+            self.assertEqual(daemon.ask(request), "ERR cooler not connected")
+        self.assertEqual(self.snapshot(daemon), before)
+        # An invalid request is still told what is wrong with it
+        self.assertEqual(daemon.ask("MODE 3"), "ERR unsupported mode 3")
+        daemon.plug_in()
+        self.assertIn("mode=2 ", self.wait_for_aio(daemon, 1))
+        self.assertEqual(modes_sent(daemon)[-1], 2)
+        self.assertEqual(daemon.ask("MODE 0"), "OK")
+
+    def test_the_temperature_is_still_read_but_no_speeds_are_reported(self):
+        daemon = self.daemon()
+        daemon.set_speeds(1180, 0, 0, 589, 1694)
+        daemon.wait_cycles()
+        self.assertIn("pump=1694", daemon.ask("STATUS"))
+        daemon.unplug()
+        self.wait_for_aio(daemon, 0)
+        daemon.set_temperature(63)
+        daemon.wait_cycles()
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=63 aio=0")
+        self.assertIn("rpm=0", daemon.ask("CAPS"))
+        daemon.plug_in()
+        self.assertIn("pump=1694", self.wait_for_aio(daemon, 1))
+
+    def test_a_cooler_that_refuses_writes_is_never_called_connected(self):
+        for report in (ANY_REPORT, DUTY_REPORT, TEMP_REPORT, CPU_REPORT, SPEED_REPORT):
+            with self.subTest(f"{report:x}"):
+                daemon = self.daemon()
+                daemon.fail_writes(report)
+                if report != SPEED_REPORT:      # which a change doesn't send
+                    self.assertEqual(daemon.ask(NIGHT), "ERR cooler not connected")
+                self.wait_for_aio(daemon, 0)
+                tries = len(daemon.openings())
+                while len(daemon.openings()) < tries + 3:
+                    self.assertIn("aio=0", daemon.ask("STATUS"))
+                self.assertLessEqual(daemon.open_handles(), 1)
+                daemon.accept_writes()
+                self.wait_for_aio(daemon, 1)
+
+    def test_retries_keep_their_pace_and_stay_quiet(self):
+        daemon = self.daemon()
+        daemon.unplug()
+        self.wait_for_aio(daemon, 0)
+        wait_until(lambda: not daemon.openings()[-1][0])
+        logged = daemon.log()
+        start = len(daemon.openings())
+        slowest = 0
+        while len(daemon.openings()) < start + 4:       # clients never leave it alone
+            asked = time.monotonic()
+            daemon.ask("STATUS")
+            daemon.ask("MODE 2")
+            slowest = max(slowest, time.monotonic() - asked)
+        times = [at for _, at in daemon.openings()[start - 1:]]
+        for earlier, later in zip(times, times[1:]):
+            self.assertGreaterEqual(later - earlier, RETRY_MS)
+            self.assertLess(later - earlier, RETRY_MS * 2)
+        self.assertLess(slowest, 0.5)
+        self.assertEqual(daemon.log(), logged)
+        self.assertEqual(logged.count("Lost the AIO"), 1)
+        daemon.plug_in()
+        self.wait_for_aio(daemon, 1)
+        self.assertEqual(daemon.log().count("is back"), 1)
+
+    def test_every_handle_is_closed_once(self):
+        daemon = self.daemon()
+        for _ in range(4):
+            daemon.unplug()
+            self.wait_for_aio(daemon, 0)
+            daemon.plug_in()
+            self.wait_for_aio(daemon, 1)
+            self.assertEqual(daemon.open_handles(), 1)
+        self.assertEqual(daemon.stop(), 0)
+        self.assertEqual(daemon.open_handles(), 0)
+
+    def test_stops_cleanly_without_a_cooler(self):
+        daemon = self.daemon()
+        daemon.ask(NIGHT)
+        saved = daemon.saved_state()
+        daemon.unplug()
+        self.wait_for_aio(daemon, 0)
+        self.assertEqual(daemon.stop(), 0)
+        self.assertEqual(daemon.open_handles(), 0)
+        self.assertEqual(daemon.saved_state(), saved)
+
+        # Unplugged so late that only the last write can notice
+        daemon.plug_in()
+        daemon.start("-M", "1")
+        daemon.fail_writes(DUTY_REPORT)
+        self.assertEqual(daemon.stop(), 0)
+        self.assertEqual(daemon.open_handles(), 0)
 
 
 if __name__ == "__main__":

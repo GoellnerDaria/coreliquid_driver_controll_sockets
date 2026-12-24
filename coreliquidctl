@@ -13,8 +13,8 @@ usage()
 Usage: coreliquidctl [command]
 
 Commands:
-  status, st             current mode, custom profile and CPU temperature
-                         (the default)
+  status, st             current mode, custom profile and CPU temperature, and
+                         whether the cooler is disconnected (the default)
   silent,  s             switch to silent mode  (0)
   balance, b             switch to balance mode (1)
   game,    g             switch to game mode    (2)
@@ -157,14 +157,18 @@ set_mode()
 show_status()
 {
     answer=$(send STATUS)
-    # OK mode=2 temp=41, or OK mode=3 temp=41 profile=<id>
+    # OK mode=2 temp=41 aio=1, or OK mode=3 temp=41 aio=1 profile=<id>
     mode=$(expr "$answer" : '.*mode=\([0-9]*\)' || true)
     temp=$(expr "$answer" : '.*temp=\([0-9]*\)' || true)
     profile=$(expr "$answer" : '.* profile=\([A-Za-z0-9_-]*\)' || true)
+    aio=$(expr "$answer" : '.* aio=\([0-9]*\)' || true)
     if [ -n "$mode" ] && [ -n "$temp" ]; then
         printf 'mode: %s (%s)\n' "$(mode_name "$mode")" "$mode"
         [ -z "$profile" ] || printf 'profile: %s\n' "$profile"
         printf 'temp: %s C\n' "$temp"
+        # Older daemons don't say, and only ran with a cooler
+        [ "$aio" != 0 ] ||
+            echo 'cooler: not connected, check its USB cable (the daemon keeps retrying)'
     else
         # A daemon newer than this script may answer with more fields
         printf '%s\n' "$answer"

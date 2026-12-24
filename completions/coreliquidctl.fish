@@ -37,7 +37,7 @@ complete -c coreliquidctl -n '__fish_seen_subcommand_from mode' -a 4 -d 'default
 complete -c coreliquidctl -n '__fish_seen_subcommand_from mode' -a 5 -d smart
 
 # Protocol lines, for 'coreliquidctl raw <line>'
-complete -c coreliquidctl -n '__fish_seen_subcommand_from raw' -a STATUS -d 'OK mode=<n> temp=<c>'
+complete -c coreliquidctl -n '__fish_seen_subcommand_from raw' -a STATUS -d 'OK mode=<n> temp=<c> aio=<0|1>'
 complete -c coreliquidctl -n '__fish_seen_subcommand_from raw' -a PING   -d OK
 complete -c coreliquidctl -n '__fish_seen_subcommand_from raw' -a MODE   -d 'MODE <n>'
 complete -c coreliquidctl -n '__fish_seen_subcommand_from raw' -a CAPS   -d 'Protocol version and features'

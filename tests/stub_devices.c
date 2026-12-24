@@ -23,6 +23,28 @@ struct hid_device_ {
 static char speeds_reply[65];
 static int speeds_pending = 0;
 
+// Adds a line to a file the harness reads
+static void log_line(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "a");
+
+    if (f != NULL) {
+        fprintf(f, "%s\n", text);
+        fclose(f);
+    }
+}
+
+// The same, starting with the time
+static void log_event(const char *path, const char *text)
+{
+    char line[256];
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    snprintf(line, sizeof(line), "%ld %s", now.tv_sec * 1000L + now.tv_nsec / 1000000L, text);
+    log_line(path, line);
+}
+
 // Returns the number of fields read, or 0 if the file is missing
 static int read_file(const char *path, const char *format, ...)
 {
@@ -89,37 +111,34 @@ HID_API_EXPORT hid_device *HID_API_CALL hid_open(unsigned short vendor_id,
     hid_device *dev;
 
     (void)serial_number;
-    if ((vendor_id != 0x0db0) || (product_id != 0x6a05) || (plugged() == 0))
+    if ((vendor_id != 0x0db0) || (product_id != 0x6a05) || (plugged() == 0)) {
+        log_event(STUB("handles"), "absent");
         return NULL;
+    }
     dev = malloc(sizeof(*dev));
     if (dev != NULL)
         dev->plugged = plugged();
+    speeds_pending = 0;
+    log_event(STUB("handles"), "open");
     return dev;
 }
 
 void HID_API_EXPORT hid_close(hid_device *dev)
 {
+    log_event(STUB("handles"), "close");
     free(dev);
 }
 
 int HID_API_EXPORT hid_write(hid_device *dev, const unsigned char *data, size_t length)
 {
-    char line[256];
+    char line[200];
     int rpm[5], i, len;
     int ok = alive(dev) && !must_fail(data[1]);
-    struct timespec now;
-    FILE *f;
 
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    len = snprintf(line, sizeof(line), "%ld %s ",
-                   now.tv_sec * 1000L + now.tv_nsec / 1000000L, ok ? "ok" : "failed");
+    len = snprintf(line, sizeof(line), "%s ", ok ? "ok" : "failed");
     for (i = 0; i < (int)length; i++)
         len += snprintf(line + len, sizeof(line) - len, "%02x", data[i]);
-    f = fopen(STUB("reports"), "a");
-    if (f != NULL) {
-        fprintf(f, "%s\n", line);
-        fclose(f);
-    }
+    log_event(STUB("reports"), line);
     if (!ok)
         return -1;
 
@@ -197,5 +216,6 @@ int sensors_get_value(const sensors_chip_name *name, int subfeat_nr, double *val
 {
     (void)name;
     (void)subfeat_nr;
+    log_line(STUB("readings"), "read");
     return (read_file(STUB("temperature"), "%lf", value) == 1) ? 0 : -SENSORS_ERR_KERNEL;
 }
