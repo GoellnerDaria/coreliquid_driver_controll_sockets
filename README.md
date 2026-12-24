@@ -116,19 +116,38 @@ waterblock fan and 4 for the pump. Every curve needs ascending temperatures,
 100 % at 85 °C or below, and at least 60 % for the pump or 20 % for the fans.
 `MODE 3` is refused until all five zones have a curve.
 
-Before enabling it, check the S360 at an idle CPU with `sensors` open:
+Before enabling it, run the guided hardware test. It needs an idle CPU, about ten
+minutes, and somebody who can see and hear the fans:
 
-1. `sudo python3 tools/aio_probe.py` only reads. It has to show plausible speeds,
-   and if it reports no answer, stop here.
-2. Confirm that `coreliquidctl smart` works: it undoes everything below.
-3. With the `-DENABLE_CURVES` build running, give every zone a raised baseline and
-   enter mode 3, replacing `Z` with 0 to 4 in turn:
-   `coreliquidctl raw "CURVE Z 20:70 30:70 40:70 50:70 60:70 70:70 80:100"`,
-   then `coreliquidctl raw "MODE 3"`.
-4. Raise one zone at a time, the pump last, and check with the probe that only
-   that zone sped up:
-   `coreliquidctl raw "CURVE 3 20:100 30:100 40:100 50:100 60:100 70:100 80:100"`,
-   then `coreliquidctl raw "MODE 3"` to apply it.
+```bash
+python3 tools/aio_probe.py --dry-run          # what it would send, no device needed
+sudo systemctl stop my_msi_driver             # the daemon would interfere
+sudo python3 tools/aio_probe.py --guided
+sudo systemctl start my_msi_driver
+```
+
+| Test | What it does |
+| --- | --- |
+| T1 Readings | Checks that the pump and fans report plausible speeds |
+| T2 Zones | Raises one zone at a time and checks that only its group speeds up |
+| T3 Temperatures | Simulates a hotter CPU and checks that the waterblock fan follows its curve |
+| T4 Mode after stop | Records whether Smart and Balance react to a simulated hot CPU, and hold that speed once updates stop |
+
+It first makes sure that Smart can be restored. For T2 and T3 every zone then
+starts at 70 % and is only ever raised, the pump last. The CPU temperature is
+shown throughout, and the test stops above 70 °C, when the temperature can't be
+read, when a test fails, on `q` and on Ctrl-C. However it ends, it goes back to
+Smart and tells the cooler 100 °C, so it may be loud until the daemon runs again.
+Only killing the script with `kill -9` prevents that. If so, start the daemon and
+run `coreliquidctl smart`.
+
+The results are printed and saved to `s360-test-<date>.md` in the current
+directory, or to the file given with `--summary`. Leave curves disabled unless T1,
+T2 and T3 passed.
+
+Without options, `sudo python3 tools/aio_probe.py` only reads the speeds and the
+configured curves. That is safe while the daemon is running. The script's own
+tests need no cooler: `python3 -m unittest discover -s tests`.
 
 If the daemon is killed or crashes in mode 3, the duties hold at the last
 temperature it sent until something restarts it. A normal stop returns to Smart.
