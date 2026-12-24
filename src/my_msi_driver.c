@@ -1,5 +1,4 @@
-// Compilation: 
-// gcc my_msi_driver.c -lhidapi-hidraw -lsensors -o /where/you/want/my_msi_driver
+// Compilation: run make, see the README
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +76,10 @@
 #define STATE_FILE    STATE_DIR "/state"
 // Room for the longest saved state
 #define STATE_SIZE    320
+
+// The version of the driver. The Arch package takes its version from this line, and
+// the package of the user interface asks for at least 1.0.0, the first with protocol 4.
+#define DRIVER_VERSION "1.0.0"
 
 // Bumped whenever the set of control commands changes
 #define PROTOCOL_VERSION 4
@@ -1304,6 +1307,10 @@ int main(int argc, char *argv[])
         }
         else if (!strcmp(argv[i], "startd"))
             start_daemon = 1;
+        else if (!strcmp(argv[i], "--version")) {
+            printf("coreliquid %s (protocol %d)\n", DRIVER_VERSION, PROTOCOL_VERSION);
+            exit(0);
+        }
     }
     
     // Initialize the hidapi library

@@ -1,5 +1,5 @@
 # Fish completions for coreliquidctl.
-# Install to ~/.config/fish/completions/ or /usr/share/fish/vendor_completions.d/
+# Installed by `make install`
 
 # Nothing here takes a file name
 complete -c coreliquidctl -f

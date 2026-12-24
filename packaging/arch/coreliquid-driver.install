@@ -1,0 +1,31 @@
+# The group itself is created by the systemd-sysusers hook of pacman
+
+_warn_about_old_files() {
+    if [ -e /etc/systemd/system/my_msi_driver.service ]; then
+        echo "==> /etc/systemd/system/my_msi_driver.service was installed by hand and overrides"
+        echo "    the service of this package. See 'Coming from an older version' in the README:"
+        echo "    https://github.com/GoellnerDaria/coreliquid_driver_controll_sockets#readme"
+    fi
+    if [ -e /usr/local/bin/coreliquidctl ]; then
+        echo "==> /usr/local/bin/coreliquidctl is another copy, and is probably found first."
+    fi
+}
+
+post_install() {
+    echo "==> To control the cooler without root, join the coreliquid group, then log out and"
+    echo "    back in:"
+    echo "        sudo usermod -aG coreliquid <your user name>"
+    echo "==> To start the driver now and with every boot:"
+    echo "        sudo systemctl enable --now my_msi_driver"
+    _warn_about_old_files
+}
+
+post_upgrade() {
+    echo "==> A driver that is running stays the old one until you restart it:"
+    echo "        sudo systemctl restart my_msi_driver"
+    _warn_about_old_files
+}
+
+post_remove() {
+    echo "==> Kept: the saved mode in /var/lib/coreliquid, and the coreliquid group."
+}

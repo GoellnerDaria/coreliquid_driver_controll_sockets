@@ -92,6 +92,14 @@ class HarnessTest(DaemonTest):
         self.assertEqual(daemon.reports(CPU_REPORT)[-1][4], 61)
 
 
+class VersionTest(DaemonTest):
+    def test_the_version_is_shown_without_touching_the_cooler(self):
+        daemon = Daemon(self)
+        self.assertEqual(daemon.spawn("--version", "startd").wait(5), 0)
+        self.assertRegex(daemon.log(), r"^coreliquid \d+\.\d+\.\d+ \(protocol 4\)\n$")
+        self.assertEqual(daemon.openings(), [])
+
+
 class ProfileTest(DaemonTest):
     def test_applies_all_three_curves(self):
         daemon = self.daemon()

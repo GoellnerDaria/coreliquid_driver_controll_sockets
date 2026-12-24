@@ -1,0 +1,45 @@
+# Maintainer: Darius Göllner <https://github.com/GoellnerDaria>
+#
+# Builds the last commit of the clone that this file is in, without uncommitted changes.
+# If the file was downloaded on its own, it builds the published repository.
+#
+# To allow custom profiles, which are experimental: CURVES=1 makepkg
+
+pkgname=coreliquid-driver
+# Set by pkgver(), from DRIVER_VERSION in the source
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Driver for the MSI MEG CoreLiquid S360 cooler, with a control socket'
+arch=(x86_64)
+url='https://github.com/GoellnerDaria/coreliquid_driver_controll_sockets'
+license=(GPL-3.0-only)
+# socat is for coreliquidctl
+depends=(glibc hidapi lm_sensors socat)
+makedepends=(git)
+checkdepends=(python)
+install=coreliquid-driver.install
+
+_repository=$url.git
+_clone=$(git -C "$startdir" rev-parse --show-toplevel 2>/dev/null || true)
+if [[ -f $_clone/src/my_msi_driver.c ]]; then
+    _repository=file://$_clone
+fi
+source=("$pkgname::git+$_repository")
+sha256sums=(SKIP)
+
+pkgver() {
+    sed -n 's/^#define DRIVER_VERSION "\(.*\)"$/\1/p' "$pkgname/src/my_msi_driver.c"
+}
+
+build() {
+    make -C "$pkgname" PREFIX=/usr CURVES="${CURVES:-0}"
+}
+
+check() {
+    # The tests are strict about warnings, but a newer compiler must not break the package
+    make -C "$pkgname" test CFLAGS="$CFLAGS -Wno-error"
+}
+
+package() {
+    make -C "$pkgname" install PREFIX=/usr DESTDIR="$pkgdir"
+}

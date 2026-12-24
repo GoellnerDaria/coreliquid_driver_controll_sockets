@@ -36,18 +36,137 @@ between temperature and fan speeds for three modes.
 
 ![GAME mode](pictures/game.png)
 
-## Compilation
-You need to install libsensors-dev and libhidapi-dev to compile. Then, it is as simple as:
+## Install
+
+The driver consists of:
+
+| File | What it is |
+| --- | --- |
+| `bin/coreliquid` | the driver itself |
+| `bin/coreliquidctl` | the [command line client](#command-line-client) |
+| `lib/systemd/system/my_msi_driver.service` | the service that runs the driver |
+| `lib/sysusers.d/coreliquid.conf` | declares the `coreliquid` group |
+| `share/fish/vendor_completions.d/coreliquidctl.fish` | completions for fish |
+
+They go below `/usr` with the Arch package, and below `/usr/local` with `make install`. Use
+one or the other, not both. If you installed the driver by hand before, read
+[Coming from an older version](#coming-from-an-older-version) first.
+
+### Arch Linux
 
 ```bash
-gcc my_msi_driver.c -lhidapi-hidraw -lsensors -o /where/you/want/my_msi_driver
+sudo pacman -S --needed base-devel git
+git clone https://github.com/GoellnerDaria/coreliquid_driver_controll_sockets.git
+cd coreliquid_driver_controll_sockets/packaging/arch
+makepkg -si
 ```
 
-Here, I use libhidapi-hidraw, but I guess it would work as well with libhidapi-libusb0.
-I choose the primer because it seems to be the recommanded one these days.
+This builds the last commit of the clone, without uncommitted changes. To update, run
+`git pull` and `makepkg -si` again, then `sudo systemctl restart my_msi_driver`.
+
+### Other distributions
+
+Install a C compiler, make, git and the headers of hidapi and libsensors. `coreliquidctl`
+also needs one of socat, nc (with support for Unix sockets) or python3.
+
+| Distribution | Packages |
+| --- | --- |
+| Arch | `base-devel git hidapi lm_sensors socat` |
+| Debian, Ubuntu | `build-essential git libhidapi-dev libsensors-dev socat` |
+| Fedora | `gcc make git hidapi-devel lm_sensors-devel socat` |
+
+```bash
+git clone https://github.com/GoellnerDaria/coreliquid_driver_controll_sockets.git
+cd coreliquid_driver_controll_sockets
+make
+sudo make install
+sudo systemctl daemon-reload
+```
+
+`make install` only installs what `make` has built. `PREFIX` (`/usr/local` by default),
+`DESTDIR`, `CC`, `CPPFLAGS`, `CFLAGS` and `LDFLAGS` work as usual. Give the same `PREFIX` to
+`make install` and `make uninstall`. systemd only looks below `/usr` and `/usr/local`, so
+with another `PREFIX` also set `UNITDIR=/etc/systemd/system`.
+
+### Join the group and start the service
+
+The driver runs as root. Members of the `coreliquid` group may control it. Installing
+creates the group, but you have to add yourself:
+
+```bash
+sudo usermod -aG coreliquid $USER
+```
+
+Log out and back in for that to apply. Then start the driver, now and with every boot:
+
+```bash
+sudo systemctl enable --now my_msi_driver
+coreliquidctl
+```
+
+The group is created by `systemd-sysusers`: pacman runs it for the package, and
+`make install` runs it when it is root and `DESTDIR` is empty. Without `systemd-sysusers`,
+`make install` uses `groupadd` instead. If neither works it says so, and the control socket
+is for root only until the group exists.
+
+The service starts in Smart mode until you choose another one. To change that default, run
+`sudo systemctl edit my_msi_driver`, which survives updates, and enter this, with the path
+that `systemctl cat my_msi_driver` shows:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/coreliquid -M 2 startd
+```
+
+### Coming from an older version
+
+Before, the program and the service file were copied by hand. A service file in
+`/etc/systemd/system` overrides the installed one, so the old program would keep running.
+Remove the old files before you install:
+
+```bash
+systemctl cat my_msi_driver                 # shows the file, and the program in ExecStart
+sudo systemctl disable --now my_msi_driver
+sudo rm /etc/systemd/system/my_msi_driver.service
+sudo rm /usr/local/bin/coreliquid           # or wherever ExecStart pointed
+sudo rm /usr/local/bin/coreliquidctl        # would be found before the one in /usr/bin
+sudo systemctl daemon-reload
+```
+
+If you had copied the fish completions, delete
+`~/.config/fish/completions/coreliquidctl.fish`, and
+`/usr/share/fish/vendor_completions.d/coreliquidctl.fish` too: pacman refuses to install
+over that one.
+
+Then install as above, and enable the service again. The mode saved by an older version isn't
+taken over: the driver starts in Smart until you choose a mode. A default that you had set
+with **-M** in the old file has to be set again, as described above. The group and your
+membership stay as they are.
+
+### Uninstall
+
+```bash
+sudo systemctl disable --now my_msi_driver
+sudo pacman -R coreliquid-driver            # the Arch package
+sudo make uninstall                         # or after make install, with the same PREFIX
+sudo systemctl daemon-reload
+```
+
+This removes exactly the files listed above. The saved mode and the group stay. To remove
+them too:
+
+```bash
+sudo rm -r /var/lib/coreliquid
+sudo groupdel coreliquid
+```
 
 ## Usage
-my_msi_driver **-M** *mode* [ **startd** ]
+coreliquid **-M** *mode* [ **startd** ]
+
+coreliquid **--version**
+
+**--version** prints the version of the driver and of its protocol, and does nothing else.
 
 **-M** sets the cooling mode to *mode*. For the daemon this is only the default,
 used until a mode or custom profile has been chosen over the control socket: from
@@ -60,7 +179,8 @@ Earlier versions kept the mode in `/var/lib/coreliquid/mode` and curves in
 `/var/lib/coreliquid/curves`. Both are ignored now, so after an upgrade the daemon
 starts with **-M** until you choose a mode again. You can delete them.
 
-**startd** starts the driver daemon. This should rather be done through systemctl (see below).
+**startd** starts the driver daemon. This should rather be done
+through systemctl, see [Install](#install).
 
 Without **startd**, the program fails with exit code 1 when there is no cooler. The
 daemon starts anyway and keeps looking for it, see
@@ -69,39 +189,12 @@ for lack of a CPU temperature sensor, see
 [When the CPU temperature can't be read](#when-the-cpu-temperature-cant-be-read). It
 runs until it is stopped, and then exits with code 0.
 
-## Daemon
-If you want this program to run as a daemon on your system, just:
-
-```bash
-sudo cp my_msi_driver.service /etc/systemd/system/
-```
-
-In this file, you **must** replace the ExecStart path with where you put the
-executable before the first start, and choose your default cooling mode. Then run:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable my_msi_driver.service
-```
-
-The driver will start as a daemon on next boot. If you want it to run at once:
-
-```bash
-sudo systemctl start my_msi_driver
-```
-
 ## Control socket
 While running as a daemon, the driver listens on a Unix socket at
 `/run/coreliquid/control.sock`, so that the cooling mode can be changed without
-restarting it. The socket belongs to the `coreliquid` group and is only readable
-by root if that group doesn't exist, so create it and add yourself to it:
-
-```bash
-sudo groupadd -f coreliquid
-sudo usermod -aG coreliquid $USER
-```
-
-You need to log out and back in for the new group to apply.
+restarting it. The socket belongs to the `coreliquid` group, which you have to
+[join](#join-the-group-and-start-the-service). If that group doesn't exist, only root can
+use the socket.
 
 The protocol is one line of text per connection, ending with a newline and at most
 255 bytes long. The daemon answers with a single line starting with either `OK` or
@@ -113,8 +206,8 @@ The protocol is one line of text per connection, ending with a newline and at mo
 | `STATUS` | `OK mode=5 temp=42 aio=1 sensor=1` | Current mode and last CPU temperature read, `aio=0` while the cooler is disconnected, `sensor=0` and `temp=0` while the CPU temperature can't be read, `profile=`*id* in mode 3, plus fan and pump speeds once the AIO has reported them |
 | `PING` | `OK` | Checks that the daemon is alive |
 | `CAPS` | `OK version=4 modes=0,1,2,4,5 persist=1 curves=0 rpm=1` | What this daemon supports |
-| `PROFILE `*id radiator waterblock pump* | `OK` | Applies a custom profile and keeps it like a mode, with `-DENABLE_CURVES` only |
-| `GETPROFILE` | `OK id=... radiator=... waterblock=... pump=...` | Reads back the last custom profile, with `-DENABLE_CURVES` only |
+| `PROFILE `*id radiator waterblock pump* | `OK` | Applies a custom profile and keeps it like a mode, with `CURVES=1` only |
+| `GETPROFILE` | `OK id=... radiator=... waterblock=... pump=...` | Reads back the last custom profile, with `CURVES=1` only |
 
 A mode or profile that the cooler doesn't take is answered with
 `ERR cooler not connected`, and the previous one stays active and saved.
@@ -159,7 +252,8 @@ journal gets one line per wake-up.
 
 ### Custom profiles (experimental)
 
-Custom profiles are refused unless the daemon is built with `-DENABLE_CURVES`. The
+Custom profiles are refused unless the driver is built with `make CURVES=1`, or
+`CURVES=1 makepkg -si` for the Arch package. The
 report format comes from liquidctl's driver for the MPG K360, and has not been
 confirmed on the S360.
 
@@ -239,23 +333,10 @@ Talking to the socket by hand gets old quickly, so `coreliquidctl` wraps it in a
 plain command. It is a POSIX shell script with no dependency beyond one of
 `socat`, `nc` or `python3`, whichever your system already has.
 
-### Install
+It is installed together with the driver, and so are completions for fish. They offer the
+mode names, the mode numbers after `mode`, and the protocol lines after `raw`.
 
-```bash
-sudo install -m 755 coreliquidctl /usr/local/bin/
-```
-
-The name is deliberately not `coreliquid`: that is the daemon binary, and the
-two live side by side in `/usr/local/bin`.
-
-Fish users can also install the completions, which offer the mode names, the
-mode numbers after `mode`, and the protocol lines after `raw`:
-
-```bash
-install -m 644 completions/coreliquidctl.fish ~/.config/fish/completions/
-# or, system wide:
-sudo install -m 644 completions/coreliquidctl.fish /usr/share/fish/vendor_completions.d/
-```
+The name is deliberately not `coreliquid`: that is the driver itself.
 
 ### Use
 
@@ -325,10 +406,11 @@ a running process never picks up groups granted after it started. Re-running
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests
+make test
 ```
 
 They need no cooler, and are safe to run next to an installed daemon. The daemon's
 tests compile the real source against a simulated cooler and CPU sensor
-(`tests/stub_devices.c`) instead of hidapi and libsensors, with simulated sleep, so they do need gcc and
-the headers of both libraries.
+(`tests/stub_devices.c`) instead of hidapi and libsensors, with simulated sleep. They need
+gcc, make, Python 3 and the headers of both libraries. The tests of `make install` only
+write to a temporary directory.
