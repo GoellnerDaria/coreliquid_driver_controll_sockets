@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <errno.h>
+#include <ctype.h>
 #include <time.h>
 #include <poll.h>
 #include <grp.h>
@@ -26,16 +27,27 @@
 #define CONTROL_GROUP "coreliquid"
 // How often to look for the control group again when it was missing at startup
 #define GROUP_RETRY_MS 30000
+// Longest request, including its newline
+#define REQUEST_MAX   255
+// How long a client may take to send its request. The temperature loop waits
+// meanwhile.
+#define REQUEST_TIMEOUT_MS 200
+
+// Time between two temperature readings
+#ifndef CYCLE_MS
+#define CYCLE_MS      2000
+#endif
 
 // What must survive a restart
 #ifndef STATE_DIR
 #define STATE_DIR     "/var/lib/coreliquid"
 #endif
-#define STATE_MODE    STATE_DIR "/mode"
-#define STATE_CURVES  STATE_DIR "/curves"
+#define STATE_FILE    STATE_DIR "/state"
+// Room for the longest saved state
+#define STATE_SIZE    320
 
 // Bumped whenever the set of control commands changes
-#define PROTOCOL_VERSION 3
+#define PROTOCOL_VERSION 4
 
 // Custom curves are only advertised once they are confirmed on the hardware.
 // Build with -DENABLE_CURVES to turn them on.
@@ -48,14 +60,18 @@
 // The AIO has five independently driven zones: radiator fans 1 to 3, the
 // waterblock fan and the pump
 #define ZONE_COUNT    5
-#define ZONE_PUMP     4
 #define CURVE_POINTS  7
+// Room for the longest curve as text: seven "100:100" and what separates them
+#define CURVE_TEXT_SIZE (CURVE_POINTS * 8)
+#define PROFILE_ID_MAX  36
+#define PROFILE_ID_CHARS \
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 // Limits enforced on every curve, whichever client sends it
 #define MIN_DUTY_PUMP 60
 #define MIN_DUTY_FAN  20
 #define MAX_FULL_SPEED_TEMP 85
 
-// Fan modes, unused
+// Fan modes
 typedef enum FanMode {
     SILENT = 0,
     BALANCE = 1,
@@ -65,36 +81,61 @@ typedef enum FanMode {
     SMART = 5
 } FanMode;
 
+// What a custom profile sets a curve for. The radiator curve drives all three
+// radiator fans.
+typedef enum FanGroup {
+    RADIATOR = 0,
+    WATERBLOCK = 1,
+    PUMP = 2,
+    GROUP_COUNT = 3
+} FanGroup;
+
+const char *const group_names[GROUP_COUNT] = { "radiator", "waterblock", "pump" };
+const FanGroup zone_groups[ZONE_COUNT] = { RADIATOR, RADIATOR, RADIATOR, WATERBLOCK, PUMP };
+
 // One temperature to duty curve
 typedef struct Curve {
-    int set;
     int temp[CURVE_POINTS];
     int duty[CURVE_POINTS];
 } Curve;
+
+// A custom profile. The ID is the client's, and means nothing to the daemon.
+typedef struct Profile {
+    char id[PROFILE_ID_MAX + 1];    // empty if there is no profile
+    Curve curves[GROUP_COUNT];
+} Profile;
+
+// Everything the user has chosen, which is also what survives a restart
+typedef struct Choice {
+    int mode;
+    int last_builtin;               // last built-in mode selected, or -1
+    Profile profile;                // kept while a built-in mode is active
+} Choice;
 
 // Flags set by the signal handlers
 volatile sig_atomic_t stop = 0;
 volatile sig_atomic_t reload_requested = 0;
 
 // State reported to control clients
-int current_mode = SMART;
+Choice current = { .mode = SMART, .last_builtin = -1 };
 int current_temp = 0;
 // Last speeds read from the AIO, in the order of the status report
 int rpm_valid = 0;
 int rpm_fan1, rpm_fan2, rpm_fan3, rpm_waterblock, rpm_pump;
 
-// Curves of the CUSTOMIZE mode, per zone
-Curve curves[ZONE_COUNT];
+// Set while the AIO may hold only part of the current choice, because a write
+// failed halfway and couldn't be undone
+int reapply_pending = 0;
 
-// The mode the state file holds, or -1 if it holds none
-int persisted_mode = -1;
+// The state file's content, or empty if it holds nothing usable
+char saved_state[STATE_SIZE] = "";
 // Whether the control socket has been handed over to the control group
 int group_applied = 0;
 long next_group_retry = 0;
 
-void set_fan_mode(hid_device *handle, int fan_mode);
-void apply_curves(hid_device *handle);
-void push_temperature(hid_device *handle, int itemp);
+int set_fan_mode(hid_device *handle, int fan_mode);
+int apply_curves(hid_device *handle, const Profile *profile);
+int push_temperature(hid_device *handle, int itemp);
 
 /**
  * Current value of the monotonic clock, in milliseconds.
@@ -142,196 +183,279 @@ int state_write(const char *path, const char *content)
 }
 
 /**
- * Check a curve against the limits every curve must respect.
- *
- * \param zone the zone the curve is for
- * \param temp the temperatures of its points
- * \param duty the duties of its points
- * \return NULL if the curve is acceptable, the reason it isn't otherwise
+ * \return 1 if the mode is one the AIO runs by itself
  */
-const char *curve_check(int zone, const int *temp, const int *duty)
+int is_builtin(int mode)
 {
-    int i;
-    int min_duty = (zone == ZONE_PUMP) ? MIN_DUTY_PUMP : MIN_DUTY_FAN;
-
-    for (i = 0; i < CURVE_POINTS; i++) {
-        if ((temp[i] < 0) || (temp[i] > 100))
-            return "temperature out of range";
-        if ((i > 0) && (temp[i] <= temp[i - 1]))
-            return "temperatures not ascending";
-        if (duty[i] > 100)
-            return "duty above 100";
-        if (duty[i] < min_duty)
-            return "duty below minimum";
-    }
-    if ((duty[CURVE_POINTS - 1] != 100) || (temp[CURVE_POINTS - 1] > MAX_FULL_SPEED_TEMP))
-        return "last point must be 100 percent at 85 degrees or less";
-    return NULL;
-}
-
-/**
- * Parse the seven temp:duty points of a curve.
- *
- * \param text the points, separated by whitespace
- * \param temp receives the temperatures
- * \param duty receives the duties
- * \return 0 on success, -1 if the text doesn't hold exactly seven points
- */
-int curve_parse(const char *text, int *temp, int *duty)
-{
-    int i, used;
-
-    for (i = 0; i < CURVE_POINTS; i++) {
-        if (sscanf(text, " %d:%d%n", &temp[i], &duty[i], &used) != 2)
-            return -1;
-        text += used;
-    }
-    return (text[strspn(text, " \t")] == '\0') ? 0 : -1;
-}
-
-/**
- * Write a zone's curve as temp:duty points.
- *
- * \param zone the zone
- * \param separator what goes between two points
- * \param out buffer the text is written to
- * \param size size of the buffer
- */
-void curve_format(int zone, char separator, char *out, size_t size)
-{
-    int i;
-    size_t len = 0;
-
-    out[0] = '\0';
-    for (i = 0; i < CURVE_POINTS; i++) {
-        if (i > 0)
-            out[len++] = separator;
-        len += snprintf(out + len, size - len, "%d:%d", curves[zone].temp[i], curves[zone].duty[i]);
-    }
-}
-
-/**
- * \return 1 if every zone has a curve, which CUSTOMIZE requires
- */
-int curves_ready(void)
-{
-    int zone;
-
-    if (!CURVES_ENABLED)
-        return 0;
-    for (zone = 0; zone < ZONE_COUNT; zone++)
-        if (!curves[zone].set)
-            return 0;
-    return 1;
-}
-
-/**
- * Save all the configured curves. Each line is a zone followed by its points.
- */
-void state_save_curves(void)
-{
-    char content[ZONE_COUNT * 80] = "", points[72];
-    size_t len = 0;
-    int zone;
-
-    for (zone = 0; zone < ZONE_COUNT; zone++) {
-        if (curves[zone].set) {
-            curve_format(zone, ' ', points, sizeof(points));
-            len += snprintf(content + len, sizeof(content) - len, "%d %s\n", zone, points);
-        }
-    }
-    state_write(STATE_CURVES, content);
-}
-
-/**
- * Load the saved curves. The whole file is ignored if any line of it is bad,
- * so a damaged file can never drive a zone with a partial curve.
- */
-void state_load_curves(void)
-{
-    FILE *f;
-    char line[128];
-    Curve loaded[ZONE_COUNT];
-    int zone, used;
-
-    f = fopen(STATE_CURVES, "r");
-    if (f == NULL)
-        return;
-    memset(loaded, 0, sizeof(loaded));
-    while (fgets(line, sizeof(line), f) != NULL) {
-        line[strcspn(line, "\r\n")] = '\0';
-        if ((sscanf(line, "%d%n", &zone, &used) != 1) || (zone < 0) || (zone >= ZONE_COUNT) ||
-            (curve_parse(line + used, loaded[zone].temp, loaded[zone].duty) != 0) ||
-            (curve_check(zone, loaded[zone].temp, loaded[zone].duty) != NULL)) {
-            fprintf(stderr, "Ignoring invalid %s\n", STATE_CURVES);
-            fclose(f);
-            return;
-        }
-        loaded[zone].set = 1;
-    }
-    fclose(f);
-    memcpy(curves, loaded, sizeof(curves));
-}
-
-/**
- * \return 1 if the mode may be restored from the state file
- */
-int mode_restorable(long mode)
-{
-    if (mode == CUSTOMIZE)
-        return curves_ready();
     return (mode == SILENT) || (mode == BALANCE) || (mode == GAME) || (mode == DEFAULT) ||
            (mode == SMART);
 }
 
 /**
- * Read the persisted mode. Anything but a valid mode counts as no state file.
+ * Check a curve against the limits every curve must respect.
  *
- * \return the mode, or -1 if there is none
+ * \param group what the curve is for
+ * \param curve the curve
+ * \return NULL if the curve is acceptable, the reason it isn't otherwise
  */
-int state_read_mode(void)
+const char *curve_check(FanGroup group, const Curve *curve)
 {
-    FILE *f;
-    char line[16], *end;
-    long mode;
+    int i;
+    int min_duty = (group == PUMP) ? MIN_DUTY_PUMP : MIN_DUTY_FAN;
 
-    f = fopen(STATE_MODE, "r");
-    if (f == NULL)
-        return -1;
-    if (fgets(line, sizeof(line), f) == NULL) {
-        fclose(f);
+    for (i = 0; i < CURVE_POINTS; i++) {
+        if ((curve->temp[i] < 0) || (curve->temp[i] > 100))
+            return "temperature out of range";
+        if ((i > 0) && (curve->temp[i] <= curve->temp[i - 1]))
+            return "temperatures not ascending";
+        if (curve->duty[i] > 100)
+            return "duty above 100";
+        if (curve->duty[i] < min_duty)
+            return "duty below minimum";
+    }
+    if ((curve->duty[CURVE_POINTS - 1] != 100) ||
+        (curve->temp[CURVE_POINTS - 1] > MAX_FULL_SPEED_TEMP))
+        return "last point must be 100 percent at 85 degrees or less";
+    return NULL;
+}
+
+/**
+ * Read a number of one to three digits, which can't overflow. No sign or space
+ * is allowed.
+ *
+ * \param text moved past the number
+ * \return the number, or -1 if there is none or it is longer
+ */
+int parse_number(const char **text)
+{
+    int digits, value = 0;
+
+    for (digits = 0; isdigit((unsigned char)**text); digits++, (*text)++) {
+        if (digits == 3)
+            return -1;
+        value = value * 10 + (**text - '0');
+    }
+    return (digits > 0) ? value : -1;
+}
+
+/**
+ * Parse a curve, seven temp:duty points joined by commas.
+ *
+ * \param text moved past the curve
+ * \param curve receives the points
+ * \return 0 on success, -1 if there aren't exactly seven points
+ */
+int curve_parse(const char **text, Curve *curve)
+{
+    int i;
+
+    for (i = 0; i < CURVE_POINTS; i++) {
+        if ((i > 0) && (*(*text)++ != ','))
+            return -1;
+        curve->temp[i] = parse_number(text);
+        if ((curve->temp[i] < 0) || (*(*text)++ != ':'))
+            return -1;
+        curve->duty[i] = parse_number(text);
+        if (curve->duty[i] < 0)
+            return -1;
+    }
+    return ((**text == ' ') || (**text == '\0')) ? 0 : -1;
+}
+
+/**
+ * Write a curve the way curve_parse() reads it.
+ *
+ * \param curve the curve
+ * \param out buffer of CURVE_TEXT_SIZE the text is written to
+ */
+void curve_format(const Curve *curve, char *out)
+{
+    int i;
+    size_t len = 0;
+
+    for (i = 0; i < CURVE_POINTS; i++)
+        len += snprintf(out + len, CURVE_TEXT_SIZE - len, "%s%d:%d", (i > 0) ? "," : "",
+                        curve->temp[i], curve->duty[i]);
+}
+
+/**
+ * Parse and check a whole profile: an ID and the three curves, separated by
+ * single spaces.
+ *
+ * \param text the profile
+ * \param profile receives it. Only usable on success.
+ * \param reason buffer that receives why the profile is refused
+ * \param reason_size size of that buffer
+ * \return 0 on success, -1 otherwise
+ */
+int profile_parse(const char *text, Profile *profile, char *reason, size_t reason_size)
+{
+    const char *problem;
+    size_t len = strspn(text, PROFILE_ID_CHARS);
+    int group;
+
+    if ((len < 1) || (len > PROFILE_ID_MAX) || ((text[len] != ' ') && (text[len] != '\0'))) {
+        snprintf(reason, reason_size, "bad id");
         return -1;
     }
-    fclose(f);
-    mode = strtol(line, &end, 10);
-    if ((end == line) || ((*end != '\n') && (*end != '\0')) || !mode_restorable(mode))
+    memset(profile, 0, sizeof(*profile));
+    memcpy(profile->id, text, len);
+    text += len;
+    for (group = 0; group < GROUP_COUNT; group++) {
+        if (*text == '\0')
+            break;
+        text++;
+        if (curve_parse(&text, &profile->curves[group]) != 0)
+            problem = "expected 7 temp:duty points";
+        else
+            problem = curve_check(group, &profile->curves[group]);
+        if (problem != NULL) {
+            snprintf(reason, reason_size, "bad %s curve %s", group_names[group], problem);
+            return -1;
+        }
+    }
+    if ((group < GROUP_COUNT) || (*text != '\0')) {
+        snprintf(reason, reason_size, "bad profile expected an id and 3 curves");
         return -1;
-    return (int)mode;
+    }
+    return 0;
 }
 
 /**
- * Persist the mode, if it isn't what the state file already holds.
+ * Write a choice the way the state file holds it.
+ *
+ * \param choice the choice
+ * \param out buffer of STATE_SIZE the text is written to
  */
-void state_save_mode(int mode)
+void state_format(const Choice *choice, char *out)
 {
-    char content[16];
+    char curves[GROUP_COUNT][CURVE_TEXT_SIZE];
+    int group, len;
 
-    if (mode == persisted_mode)
-        return;
-    snprintf(content, sizeof(content), "%d\n", mode);
-    if (state_write(STATE_MODE, content) == 0)
-        persisted_mode = mode;
+    len = snprintf(out, STATE_SIZE, "mode=%d\nbuiltin=%d\nprofile=", choice->mode,
+                   choice->last_builtin);
+    if (choice->profile.id[0] != '\0') {
+        for (group = 0; group < GROUP_COUNT; group++)
+            curve_format(&choice->profile.curves[group], curves[group]);
+        len += snprintf(out + len, STATE_SIZE - len, "%s %s %s %s", choice->profile.id,
+                        curves[RADIATOR], curves[WATERBLOCK], curves[PUMP]);
+    }
+    snprintf(out + len, STATE_SIZE - len, "\n");
 }
 
 /**
- * Apply a firmware mode, or the configured curves for CUSTOMIZE.
+ * Parse the content of the state file. Anything state_format() wouldn't have
+ * written makes the whole of it invalid.
+ *
+ * \param text the content
+ * \param choice receives it. Only usable on success.
+ * \return 0 on success, -1 otherwise
  */
-void apply_mode(hid_device *handle, int mode)
+int state_parse(const char *text, Choice *choice)
 {
-    if (mode == CUSTOMIZE)
-        apply_curves(handle);
-    else
-        set_fan_mode(handle, mode);
+    char profile[STATE_SIZE], reason[128], expected[STATE_SIZE];
+    int used = 0;
+
+    memset(choice, 0, sizeof(*choice));
+    if ((sscanf(text, "mode=%1d builtin=%2d profile=%n", &choice->mode, &choice->last_builtin,
+                &used) != 2) || (used == 0))
+        return -1;
+    snprintf(profile, sizeof(profile), "%s", text + used);
+    profile[strcspn(profile, "\n")] = '\0';
+    if ((profile[0] != '\0') &&
+        (profile_parse(profile, &choice->profile, reason, sizeof(reason)) != 0))
+        return -1;
+    if (!is_builtin(choice->mode) &&
+        ((choice->mode != CUSTOMIZE) || (choice->profile.id[0] == '\0')))
+        return -1;
+    if (!is_builtin(choice->last_builtin) && (choice->last_builtin != -1))
+        return -1;
+    // Catches a missing end and any junk the steps above let through
+    state_format(choice, expected);
+    return strcmp(text, expected) ? -1 : 0;
+}
+
+/**
+ * Load the state file. A damaged file is ignored as a whole, so it can never
+ * drive the AIO with half a profile.
+ *
+ * \param choice receives what was saved. Only usable on success.
+ * \param fallback_mode the mode to use if the saved one isn't available
+ * \return 0 on success, -1 if nothing usable is saved
+ */
+int state_load(Choice *choice, int fallback_mode)
+{
+    char content[STATE_SIZE];
+    size_t len;
+    FILE *f;
+
+    saved_state[0] = '\0';
+    f = fopen(STATE_FILE, "r");
+    if (f == NULL) {
+        if (errno != ENOENT)
+            fprintf(stderr, "Cannot read %s: %s\n", STATE_FILE, strerror(errno));
+        return -1;
+    }
+    len = fread(content, 1, sizeof(content) - 1, f);
+    fclose(f);
+    content[len] = '\0';
+    // A zero byte in the file would hide whatever follows it
+    if ((strlen(content) != len) || (state_parse(content, choice) != 0)) {
+        fprintf(stderr, "Ignoring damaged %s\n", STATE_FILE);
+        return -1;
+    }
+    strcpy(saved_state, content);
+    if ((choice->mode == CUSTOMIZE) && !CURVES_ENABLED)
+        choice->mode = (choice->last_builtin >= 0) ? choice->last_builtin : fallback_mode;
+    return 0;
+}
+
+/**
+ * Save the current choice, if it isn't what the state file already holds.
+ *
+ * \return 0 if it is saved, -1 otherwise
+ */
+int state_save(void)
+{
+    char content[STATE_SIZE];
+
+    state_format(&current, content);
+    if (!strcmp(content, saved_state))
+        return 0;
+    if (state_write(STATE_FILE, content) != 0)
+        return -1;
+    strcpy(saved_state, content);
+    return 0;
+}
+
+/**
+ * Send a choice to the AIO.
+ *
+ * \return 0 on success, -1 if the AIO didn't take all of it
+ */
+int apply_choice(hid_device *handle, const Choice *choice)
+{
+    if (choice->mode == CUSTOMIZE)
+        return apply_curves(handle, &choice->profile);
+    return set_fan_mode(handle, choice->mode);
+}
+
+/**
+ * Make a choice the current one, provided the AIO takes it.
+ *
+ * \return 0 on success, -1 if the previous choice stays current
+ */
+int change_choice(hid_device *handle, const Choice *choice)
+{
+    if (apply_choice(handle, choice) != 0) {
+        // Some of the reports may have got through. New duties at the old
+        // temperatures are nobody's choice, so put the previous one back.
+        reapply_pending = (apply_choice(handle, &current) != 0);
+        return -1;
+    }
+    current = *choice;
+    reapply_pending = 0;
+    return 0;
 }
 
 /**
@@ -399,68 +523,95 @@ int control_open(void)
 }
 
 /**
- * Store the curve of a CURVE command. It takes effect on the next MODE 3.
+ * Switch to another choice and save it, for the commands that do so.
  *
- * \param args the command, after the CURVE keyword
+ * \param handle handle on the AIO device
+ * \param choice the choice, already validated
  * \param answer buffer the answer is written to
  * \param answer_size size of the answer buffer
  */
-void control_set_curve(const char *args, char *answer, size_t answer_size)
+void control_change(hid_device *handle, const Choice *choice, char *answer, size_t answer_size)
 {
-    int zone, used, temp[CURVE_POINTS], duty[CURVE_POINTS];
-    const char *reason;
-
-    if (!CURVES_ENABLED) {
-        snprintf(answer, answer_size, "ERR curves unsupported\n");
-        return;
-    }
-    if (sscanf(args, "%d%n", &zone, &used) != 1) {
-        snprintf(answer, answer_size, "ERR bad zone\n");
-        return;
-    }
-    if ((zone < 0) || (zone >= ZONE_COUNT)) {
-        snprintf(answer, answer_size, "ERR bad zone %d\n", zone);
-        return;
-    }
-    if (curve_parse(args + used, temp, duty) != 0) {
-        snprintf(answer, answer_size, "ERR bad curve expected 7 temp:duty points\n");
-        return;
-    }
-    reason = curve_check(zone, temp, duty);
-    if (reason != NULL) {
-        snprintf(answer, answer_size, "ERR bad curve %s\n", reason);
-        return;
-    }
-    memcpy(curves[zone].temp, temp, sizeof(temp));
-    memcpy(curves[zone].duty, duty, sizeof(duty));
-    curves[zone].set = 1;
-    state_save_curves();
-    snprintf(answer, answer_size, "OK\n");
+    if (change_choice(handle, choice) != 0)
+        snprintf(answer, answer_size, "ERR cooler not connected\n");
+    else if (state_save() != 0)
+        snprintf(answer, answer_size, "OK saved=0\n");
+    else
+        snprintf(answer, answer_size, "OK\n");
 }
 
 /**
- * Answer a GETCURVE command.
+ * Execute a MODE command.
  *
- * \param zone the zone asked for
+ * \param handle handle on the AIO device
+ * \param args the command, after its keyword
  * \param answer buffer the answer is written to
  * \param answer_size size of the answer buffer
  */
-void control_get_curve(int zone, char *answer, size_t answer_size)
+void control_set_mode(hid_device *handle, const char *args, char *answer, size_t answer_size)
 {
-    char points[72];
+    Choice next = current;
+    int mode = parse_number(&args);
+
+    if ((mode < 0) || (*args != '\0')) {
+        snprintf(answer, answer_size, "ERR bad mode\n");
+        return;
+    }
+    if (!is_builtin(mode)) {
+        snprintf(answer, answer_size, "ERR unsupported mode %d\n", mode);
+        return;
+    }
+    next.mode = next.last_builtin = mode;
+    control_change(handle, &next, answer, answer_size);
+}
+
+/**
+ * Execute a PROFILE command.
+ *
+ * \param handle handle on the AIO device
+ * \param args the command, after its keyword
+ * \param answer buffer the answer is written to
+ * \param answer_size size of the answer buffer
+ */
+void control_set_profile(hid_device *handle, const char *args, char *answer, size_t answer_size)
+{
+    Choice next = current;
+    char reason[128];
+
+    if (!CURVES_ENABLED) {
+        snprintf(answer, answer_size, "ERR curves unsupported\n");
+        return;
+    }
+    if (profile_parse(args, &next.profile, reason, sizeof(reason)) != 0) {
+        snprintf(answer, answer_size, "ERR %s\n", reason);
+        return;
+    }
+    next.mode = CUSTOMIZE;
+    control_change(handle, &next, answer, answer_size);
+}
+
+/**
+ * Answer a GETPROFILE command.
+ *
+ * \param answer buffer the answer is written to
+ * \param answer_size size of the answer buffer
+ */
+void control_get_profile(char *answer, size_t answer_size)
+{
+    char curves[GROUP_COUNT][CURVE_TEXT_SIZE];
+    int group;
 
     if (!CURVES_ENABLED) {
         snprintf(answer, answer_size, "ERR curves unsupported\n");
     }
-    else if ((zone < 0) || (zone >= ZONE_COUNT)) {
-        snprintf(answer, answer_size, "ERR bad zone %d\n", zone);
-    }
-    else if (!curves[zone].set) {
-        snprintf(answer, answer_size, "ERR no curve configured\n");
+    else if (current.profile.id[0] == '\0') {
+        snprintf(answer, answer_size, "ERR no profile configured\n");
     }
     else {
-        curve_format(zone, ',', points, sizeof(points));
-        snprintf(answer, answer_size, "OK zone=%d curve=%s\n", zone, points);
+        for (group = 0; group < GROUP_COUNT; group++)
+            curve_format(&current.profile.curves[group], curves[group]);
+        snprintf(answer, answer_size, "OK id=%s radiator=%s waterblock=%s pump=%s\n",
+                 current.profile.id, curves[RADIATOR], curves[WATERBLOCK], curves[PUMP]);
     }
 }
 
@@ -474,26 +625,18 @@ void control_get_curve(int zone, char *answer, size_t answer_size)
  */
 void control_execute(hid_device *handle, const char *cmd, char *answer, size_t answer_size)
 {
-    int mode, zone;
     size_t len;
 
-    if (sscanf(cmd, "MODE %d", &mode) == 1) {
-        if ((mode < 0) || (mode > 5) || ((mode == CUSTOMIZE) && !CURVES_ENABLED)) {
-            snprintf(answer, answer_size, "ERR unsupported mode %d\n", mode);
-            return;
-        }
-        // Entering CUSTOMIZE without curve data would run every zone at zero
-        if ((mode == CUSTOMIZE) && !curves_ready()) {
-            snprintf(answer, answer_size, "ERR no curve configured\n");
-            return;
-        }
-        apply_mode(handle, mode);
-        current_mode = mode;
-        state_save_mode(mode);
-        snprintf(answer, answer_size, "OK\n");
-    }
+    if (!strncmp(cmd, "MODE ", 5))
+        control_set_mode(handle, cmd + 5, answer, answer_size);
+    else if (!strcmp(cmd, "PROFILE") || !strncmp(cmd, "PROFILE ", 8))
+        control_set_profile(handle, cmd + ((cmd[7] == ' ') ? 8 : 7), answer, answer_size);
+    else if (!strcmp(cmd, "GETPROFILE"))
+        control_get_profile(answer, answer_size);
     else if (!strcmp(cmd, "STATUS")) {
-        len = snprintf(answer, answer_size, "OK mode=%d temp=%d", current_mode, current_temp);
+        len = snprintf(answer, answer_size, "OK mode=%d temp=%d", current.mode, current_temp);
+        if (current.mode == CUSTOMIZE)
+            len += snprintf(answer + len, answer_size - len, " profile=%s", current.profile.id);
         if (rpm_valid)
             len += snprintf(answer + len, answer_size - len,
                             " pump=%d fan1=%d fan2=%d fan3=%d wbfan=%d", rpm_pump, rpm_fan1,
@@ -503,15 +646,69 @@ void control_execute(hid_device *handle, const char *cmd, char *answer, size_t a
     else if (!strcmp(cmd, "PING"))
         snprintf(answer, answer_size, "OK\n");
     else if (!strcmp(cmd, "CAPS"))
-        snprintf(answer, answer_size, "OK version=%d modes=%s persist=1 curves=%d rpm=%d\n",
-                 PROTOCOL_VERSION, CURVES_ENABLED ? "0,1,2,3,4,5" : "0,1,2,4,5", CURVES_ENABLED,
-                 rpm_valid);
-    else if (!strncmp(cmd, "CURVE ", 6))
-        control_set_curve(cmd + 6, answer, answer_size);
-    else if (sscanf(cmd, "GETCURVE %d", &zone) == 1)
-        control_get_curve(zone, answer, answer_size);
+        snprintf(answer, answer_size, "OK version=%d modes=0,1,2,4,5 persist=1 curves=%d rpm=%d\n",
+                 PROTOCOL_VERSION, CURVES_ENABLED, rpm_valid);
     else
         snprintf(answer, answer_size, "ERR unknown command\n");
+}
+
+/**
+ * Read a client's request, which ends with a newline and may arrive in pieces.
+ * One that is cut off or too long is refused rather than taken for whatever
+ * shorter request it starts with.
+ *
+ * \param fd the connection
+ * \param cmd buffer of REQUEST_MAX + 1 that receives the line, without its end
+ * \return NULL on success, the reason otherwise, empty if nothing was sent
+ */
+const char *control_read_request(int fd, char *cmd)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    long deadline = now_ms() + REQUEST_TIMEOUT_MS;
+    long remaining;
+    size_t len = 0;
+    ssize_t n;
+    char *end;
+    int too_long = 0;
+
+    // One deadline for the whole request: a client that sends it byte by byte
+    // must not stall the temperature loop either
+    while ((remaining = deadline - now_ms()) > 0) {
+        n = poll(&pfd, 1, (int)remaining);
+        if (n > 0)
+            n = recv(fd, cmd + len, REQUEST_MAX - len, MSG_DONTWAIT);
+        else if (n == 0)
+            break;
+        if (n < 0) {
+            if ((errno == EINTR) || (errno == EAGAIN))
+                continue;
+            return "";
+        }
+        if (n == 0)
+            break;
+        end = memchr(cmd + len, '\n', n);
+        len += n;
+        if ((end != NULL) && !too_long) {
+            *end = '\0';
+            // A zero byte would hide whatever follows it
+            if (strlen(cmd) != (size_t)(end - cmd))
+                return "unknown command";
+            if ((end > cmd) && (end[-1] == '\r'))
+                end[-1] = '\0';
+            return NULL;
+        }
+        if (end != NULL)
+            break;
+        if (len == REQUEST_MAX) {
+            // Take in the rest, so that the client can finish sending and
+            // gets to read the answer
+            too_long = 1;
+            len = 0;
+        }
+    }
+    if (too_long)
+        return "request too long";
+    return (len > 0) ? "incomplete request" : "";
 }
 
 /**
@@ -523,27 +720,26 @@ void control_execute(hid_device *handle, const char *cmd, char *answer, size_t a
 void control_serve(int listen_fd, hid_device *handle)
 {
     int fd;
-    ssize_t n;
-    char cmd[256], answer[256];
+    char cmd[REQUEST_MAX + 1], answer[256] = "";
+    const char *problem;
     struct timeval tv;
 
     fd = accept(listen_fd, NULL, NULL);
     if (fd < 0)
         return;
 
-    // A client that connects and says nothing must not stall the temperature loop
+    // A client that doesn't take its answer must not stall the temperature loop
     tv.tv_sec = 0;
     tv.tv_usec = 200*1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    n = recv(fd, cmd, sizeof(cmd) - 1, 0);
-    if (n > 0) {
-        cmd[n] = '\0';
-        cmd[strcspn(cmd, "\r\n")] = '\0';
+    problem = control_read_request(fd, cmd);
+    if (problem == NULL)
         control_execute(handle, cmd, answer, sizeof(answer));
+    else if (problem[0] != '\0')
+        snprintf(answer, sizeof(answer), "ERR %s\n", problem);
+    if (answer[0] != '\0')
         send(fd, answer, strlen(answer), 0);
-    }
     close(fd);
 }
 
@@ -596,20 +792,21 @@ void control_poll(int listen_fd, hid_device *handle, int timeout_ms)
  */
 void daemon_housekeeping(hid_device *handle, int listen_fd)
 {
-    int mode, had_group = group_applied;
+    Choice saved;
+    char running[STATE_SIZE];
+    int had_group = group_applied;
     int reloading = reload_requested;
 
     if (reloading) {
         reload_requested = 0;
-        if (CURVES_ENABLED)
-            state_load_curves();
-        mode = state_read_mode();
-        persisted_mode = mode;
-        if ((mode >= 0) && (mode != current_mode)) {
-            apply_mode(handle, mode);
-            current_mode = mode;
+        if (state_load(&saved, current.mode) == 0) {
+            state_format(&current, running);
+            if (strcmp(running, saved_state) && (change_choice(handle, &saved) != 0))
+                fprintf(stderr, "Cannot write the reloaded state to the AIO\n");
         }
     }
+    if (reapply_pending && (apply_choice(handle, &current) == 0))
+        reapply_pending = 0;
     if ((listen_fd >= 0) && (reloading || (!group_applied && (now_ms() >= next_group_retry)))) {
         next_group_retry = now_ms() + GROUP_RETRY_MS;
         if ((control_apply_group() == 0) && !had_group)
@@ -697,8 +894,8 @@ int monitor_cpu_temperature(hid_device *handle, int listen_fd)
                                         push_temperature(handle, itemp);
                                     }
                                     read_fan_speeds(handle);
-                                    // Wait 2s, serving control clients meanwhile
-                                    control_poll(listen_fd, handle, 2000);
+                                    // Serve control clients until the next reading
+                                    control_poll(listen_fd, handle, CYCLE_MS);
                                     daemon_housekeeping(handle, listen_fd);
                                 }
                             }
@@ -725,8 +922,9 @@ int monitor_cpu_temperature(hid_device *handle, int listen_fd)
  *
  * \param handle handle on the AIO device
  * \param itemp the temperature, in degrees
+ * \return 0 on success, -1 if the AIO didn't take it
  */
-void push_temperature(hid_device *handle, int itemp)
+int push_temperature(hid_device *handle, int itemp)
 {
     unsigned char buf[65];
     // The AIO doesn't care about CPU frequency to adapt fan speed. Set it to a dummy value.
@@ -739,18 +937,21 @@ void push_temperature(hid_device *handle, int itemp)
     buf[3] = (ifreq >> 8) & 0xFF;
     buf[4] = itemp & 0xFF;
     buf[5] = (itemp >> 8) & 0xFF;
-    hid_write(handle, buf, 65);
+    return (hid_write(handle, buf, 65) < 0) ? -1 : 0;
 }
 
 /**
- * Send the configured curves to the AIO: duties with cmd 0x40, temperatures
+ * Send a profile's curves to the AIO: duties with cmd 0x40, temperatures
  * with cmd 0x41. Each zone takes eight bytes, the mode then seven values.
  *
  * \param handle handle on the AIO device
+ * \param profile the profile
+ * \return 0 on success, -1 if the AIO didn't take all of it
  */
-void apply_curves(hid_device *handle)
+int apply_curves(hid_device *handle, const Profile *profile)
 {
     unsigned char duties[65], temps[65];
+    const Curve *curve;
     int zone, i, offset;
 
     memset(duties,0,sizeof(duties));
@@ -759,18 +960,19 @@ void apply_curves(hid_device *handle)
     duties[1] = 0x40;
     temps[1] = 0x41;
     for (zone = 0; zone < ZONE_COUNT; zone++) {
+        curve = &profile->curves[zone_groups[zone]];
         offset = 2 + zone * 8;
         duties[offset] = temps[offset] = CUSTOMIZE;
         for (i = 0; i < CURVE_POINTS; i++) {
-            duties[offset + 1 + i] = curves[zone].duty[i];
-            temps[offset + 1 + i] = curves[zone].temp[i];
+            duties[offset + 1 + i] = curve->duty[i];
+            temps[offset + 1 + i] = curve->temp[i];
         }
     }
-    hid_write(handle, duties, 65);
-    hid_write(handle, temps, 65);
+    if ((hid_write(handle, duties, 65) < 0) || (hid_write(handle, temps, 65) < 0))
+        return -1;
     // The AIO only picks a duty when it is given a temperature. Without a
     // reading yet, assume the worst rather than leave the zones idle.
-    push_temperature(handle, (current_temp > 0) ? current_temp : 100);
+    return push_temperature(handle, (current_temp > 0) ? current_temp : 100);
 }
 
 
@@ -779,8 +981,9 @@ void apply_curves(hid_device *handle)
  * 
  * \param handle handle on the AIO device
  * \param fan_mode the choosen fan mode
+ * \return 0 on success, -1 if the AIO didn't take all of it
  */
-void set_fan_mode(hid_device *handle, int fan_mode) 
+int set_fan_mode(hid_device *handle, int fan_mode) 
 {
     unsigned char buf[65];    
 
@@ -792,9 +995,10 @@ void set_fan_mode(hid_device *handle, int fan_mode)
     buf[18] = fan_mode;
     buf[26] = fan_mode;
     buf[34] = fan_mode;
-    hid_write(handle, buf, 65);
+    if (hid_write(handle, buf, 65) < 0)
+        return -1;
     buf[1] = 0x41;
-    hid_write(handle, buf, 65);  
+    return (hid_write(handle, buf, 65) < 0) ? -1 : 0;
 }
 
 /**
@@ -825,6 +1029,7 @@ int main(int argc, char *argv[])
     int start_daemon = 0;
     int listen_fd = -1;
     int status = 0;
+    Choice saved;
     hid_device *handle = NULL;
 
     // Check options
@@ -855,16 +1060,15 @@ int main(int argc, char *argv[])
         hid_exit();
         exit(1);
     }
-    // For the daemon, -M is only the default: the mode the user last chose wins
-    if (start_daemon) {
-        if (CURVES_ENABLED)
-            state_load_curves();
-        persisted_mode = state_read_mode();
-        if (persisted_mode >= 0)
-            fan_mode = persisted_mode;
+    // For the daemon, -M is only the default: what the user last chose wins
+    current.mode = fan_mode;
+    if (start_daemon && (state_load(&saved, fan_mode) == 0))
+        current = saved;
+    if (apply_choice(handle, &current) != 0) {
+        fprintf(stderr, "Cannot write to the AIO device\n");
+        reapply_pending = 1;
+        status = -1;
     }
-    apply_mode(handle, fan_mode);
-    current_mode = fan_mode;
     // Start daemon if requested
     if (start_daemon) {
         signal(SIGTERM, stopit);
@@ -875,7 +1079,7 @@ int main(int argc, char *argv[])
         status = monitor_cpu_temperature(handle, listen_fd);
         // Custom duties only follow temperatures this daemon pushes, so don't
         // leave them frozen once it is gone
-        if (current_mode == CUSTOMIZE)
+        if (current.mode == CUSTOMIZE)
             set_fan_mode(handle, SMART);
         if (listen_fd >= 0) {
             close(listen_fd);

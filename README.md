@@ -50,10 +50,15 @@ I choose the primer because it seems to be the recommanded one these days.
 my_msi_driver **-M** *mode* [ **startd** ]
 
 **-M** sets the cooling mode to *mode*. For the daemon this is only the default,
-used until a mode has been chosen over the control socket: from then on the mode
-is kept in `/var/lib/coreliquid/mode` and wins over **-M**, across restarts and
-reboots. To go back to **-M**, delete that file. Without **startd**, **-M** always
-applies.
+used until a mode or custom profile has been chosen over the control socket: from
+then on the choice is kept in `/var/lib/coreliquid/state` and wins over **-M**,
+across restarts and reboots. To go back to **-M**, delete that file and restart
+the daemon. A damaged file is ignored, and **-M** applies. Without **startd**,
+**-M** always applies.
+
+Earlier versions kept the mode in `/var/lib/coreliquid/mode` and curves in
+`/var/lib/coreliquid/curves`. Both are ignored now, so after an upgrade the daemon
+starts with **-M** until you choose a mode again. You can delete them.
 
 **startd** starts the driver daemon. This should rather be done through systemctl (see below).
 
@@ -91,30 +96,48 @@ sudo usermod -aG coreliquid $USER
 
 You need to log out and back in for the new group to apply.
 
-The protocol is one line of text per connection, and the daemon answers with a
-single line starting with either `OK` or `ERR`:
+The protocol is one line of text per connection, ending with a newline and at most
+255 bytes long. The daemon answers with a single line starting with either `OK` or
+`ERR`:
 
 | Command | Answer | Effect |
 | --- | --- | --- |
-| `MODE `*n* | `OK` | Sets the cooling mode, same values as **-M**, and keeps it across restarts |
-| `STATUS` | `OK mode=5 temp=42` | Current mode and last CPU temperature read, plus fan and pump speeds once the AIO has reported them |
+| `MODE `*n* | `OK` | Sets the cooling mode, same values as **-M**, and keeps it across restarts. `OK saved=0` if it is active but couldn't be saved. |
+| `STATUS` | `OK mode=5 temp=42` | Current mode and last CPU temperature read, `profile=`*id* in mode 3, plus fan and pump speeds once the AIO has reported them |
 | `PING` | `OK` | Checks that the daemon is alive |
-| `CAPS` | `OK version=3 modes=0,1,2,4,5 persist=1 curves=0 rpm=1` | What this daemon supports |
-| `CURVE `*zone t:d ...* | `OK` | Stores a seven point curve for a zone, with `-DENABLE_CURVES` only |
-| `GETCURVE `*zone* | `OK zone=4 curve=30:60,...` | Reads a stored curve, with `-DENABLE_CURVES` only |
+| `CAPS` | `OK version=4 modes=0,1,2,4,5 persist=1 curves=0 rpm=1` | What this daemon supports |
+| `PROFILE `*id radiator waterblock pump* | `OK` | Applies a custom profile and keeps it like a mode, with `-DENABLE_CURVES` only |
+| `GETPROFILE` | `OK id=... radiator=... waterblock=... pump=...` | Reads back the last custom profile, with `-DENABLE_CURVES` only |
 
-`systemctl reload` re-reads the saved mode without restarting the daemon. If the
+A mode or profile that the cooler doesn't take is answered with
+`ERR cooler not connected`, and the previous one stays active and saved.
+
+`systemctl reload` re-reads the saved state without restarting the daemon, and
+applies it if it differs from what is running. If the
 `coreliquid` group is created after the daemon started, the socket picks it up
 within 30 seconds.
 
-### Custom curves (experimental)
+### Custom profiles (experimental)
 
-Mode 3 stays rejected unless the daemon is built with `-DENABLE_CURVES`. The
+Custom profiles are refused unless the daemon is built with `-DENABLE_CURVES`. The
 report format comes from liquidctl's driver for the MPG K360, and has not been
-confirmed on the S360. Zones are 0 to 2 for the radiator fans, 3 for the
-waterblock fan and 4 for the pump. Every curve needs ascending temperatures,
-100 % at 85 °C or below, and at least 60 % for the pump or 20 % for the fans.
-`MODE 3` is refused until all five zones have a curve.
+confirmed on the S360.
+
+A profile is an ID and three curves: radiator fans, waterblock fan and pump. The ID
+is 1 to 36 letters, digits, `_` or `-`, and is only stored and reported. A curve is
+seven *temperature*:*duty* points joined by commas. Every curve needs ascending
+temperatures, 100 % at 85 °C or below, and at least 60 % for the pump or 20 % for
+the fans. If any part is invalid, nothing changes.
+
+```bash
+coreliquidctl raw PROFILE quiet \
+    30:25,40:35,50:45,60:60,70:75,75:85,80:100 \
+    30:30,40:40,50:50,60:60,70:75,75:85,80:100 \
+    30:60,40:70,50:75,60:85,70:100,75:100,80:100
+```
+
+`STATUS` reports mode 3 while a profile is active. `MODE 3` itself is refused: a
+profile is only entered with `PROFILE`.
 
 Before enabling it, run the guided hardware test. It needs an idle CPU, about ten
 minutes, and somebody who can see and hear the fans:
@@ -146,8 +169,7 @@ directory, or to the file given with `--summary`. Leave curves disabled unless T
 T2 and T3 passed.
 
 Without options, `sudo python3 tools/aio_probe.py` only reads the speeds and the
-configured curves. That is safe while the daemon is running. The script's own
-tests need no cooler: `python3 -m unittest discover -s tests`.
+configured curves. That is safe while the daemon is running.
 
 If the daemon is killed or crashes in mode 3, the duties hold at the last
 temperature it sent until something restarts it. A normal stop returns to Smart.
@@ -201,6 +223,8 @@ coreliquidctl ping
 daemon alive
 ```
 
+While a custom profile is active, the status also has a line with its ID.
+
 Every mode has a one-letter alias, taken from the first letter of its name:
 
 | Command | Alias | Mode |
@@ -240,3 +264,14 @@ been added to the `coreliquid` group, but your session started before that, and
 a running process never picks up groups granted after it started. Re-running
 `usermod` does nothing there. Either start a subshell that has the group, with
 `newgrp coreliquid`, or use `sudo`. Logging out and back in fixes it for good.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+They need no cooler, and are safe to run next to an installed daemon. The daemon's
+tests compile the real source against a simulated cooler and CPU sensor
+(`tests/stub_devices.c`) instead of hidapi and libsensors, so they do need gcc and
+the headers of both libraries.

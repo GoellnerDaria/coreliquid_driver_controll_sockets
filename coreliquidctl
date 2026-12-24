@@ -13,7 +13,8 @@ usage()
 Usage: coreliquidctl [command]
 
 Commands:
-  status, st             current mode and CPU temperature (the default)
+  status, st             current mode, custom profile and CPU temperature
+                         (the default)
   silent,  s             switch to silent mode  (0)
   balance, b             switch to balance mode (1)
   game,    g             switch to game mode    (2)
@@ -27,8 +28,8 @@ Note that 's' is silent, not smart and not status: it is the first letter of
 the mode name. Smart is 'm' (or 'sm'), status is 'st' or no argument at all.
 
 The daemon only serves the socket between two temperature reads, so an
-answer can take up to 2s. A mode set this way is not kept across a restart
-of the daemon: change ExecStart in the unit file for that.
+answer can take up to 2s. A mode set this way is kept across restarts of the
+daemon and reboots.
 EOF
 }
 
@@ -143,18 +144,27 @@ except OSError:
 
 set_mode()
 {
-    send "MODE $1" >/dev/null
+    answer=$(send "MODE $1")
+    case "$answer" in
+        *saved=0*)
+            echo "coreliquidctl: the mode is active, but could not be saved. It will be lost when" >&2
+            echo "the daemon restarts. Its log says why: journalctl -u my_msi_driver -n 5" >&2
+            ;;
+    esac
     show_status
 }
 
 show_status()
 {
     answer=$(send STATUS)
-    # OK mode=2 temp=41
+    # OK mode=2 temp=41, or OK mode=3 temp=41 profile=<id>
     mode=$(expr "$answer" : '.*mode=\([0-9]*\)' || true)
     temp=$(expr "$answer" : '.*temp=\([0-9]*\)' || true)
+    profile=$(expr "$answer" : '.* profile=\([A-Za-z0-9_-]*\)' || true)
     if [ -n "$mode" ] && [ -n "$temp" ]; then
-        printf 'mode: %s (%s)\ntemp: %s C\n' "$(mode_name "$mode")" "$mode" "$temp"
+        printf 'mode: %s (%s)\n' "$(mode_name "$mode")" "$mode"
+        [ -z "$profile" ] || printf 'profile: %s\n' "$profile"
+        printf 'temp: %s C\n' "$temp"
     else
         # A daemon newer than this script may answer with more fields
         printf '%s\n' "$answer"
