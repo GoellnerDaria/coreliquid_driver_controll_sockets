@@ -12,8 +12,11 @@ running daemon listens on, so that other programs can interface with it — read
 the current mode and CPU temperature, or switch the cooling mode on the fly,
 without a restart. See [Control socket](#control-socket) below for the protocol.
 
-Everything else behaves as upstream; the rest of this README describes the
-driver as a whole.
+It also differs from upstream in other ways: the chosen mode survives restarts, the daemon
+keeps running without a cooler or a CPU sensor and says so, it restores the mode after
+sleep, and it can run custom fan curves, which are still
+[experimental](#custom-profiles-experimental). The rest of this README describes the driver
+as a whole.
 
 ## Why
 Having unsuccessfully tried to use liquidctl (https://github.com/liquidctl/liquidctl) 
@@ -26,8 +29,8 @@ temperature and fan and pump speed:
     GAME = 2,
     DEFAULT = 4,
     SMART = 5.
-In this first version, the CUSTOMIZE = 3 mode is not allowed, as the 5 others
-should do the job. Here are pictures from the MSI soft for Windows, showing the link
+Mode 3, CUSTOMIZE, stands for a [custom profile](#custom-profiles-experimental) and can't
+be chosen like the others. Here are pictures from the MSI soft for Windows, showing the link
 between temperature and fan speeds for three modes.
 
 ![SILENT mode](pictures/silent.png)
@@ -216,7 +219,20 @@ The protocol is one line of text per connection, ending with a newline and at mo
 | `GETPROFILE` | `OK id=... radiator=... waterblock=... pump=...` | Reads back the last custom profile, with `CURVES=1` only |
 
 A mode or profile that the cooler doesn't take is answered with
-`ERR cooler not connected`, and the previous one stays active and saved.
+`ERR cooler not connected`, and the previous one stays active and saved. A driver built
+without `CURVES=1` answers `PROFILE` and `GETPROFILE` with `ERR curves unsupported`. Programs
+may rely on the wording of these two. All other reasons are only for people to read, and can
+change.
+
+For instance:
+
+```bash
+echo MODE 0 | nc -U /run/coreliquid/control.sock
+```
+
+The daemon serves control clients between two temperature readings, so a command
+can take up to 2s to be answered. You rarely need to speak the protocol by hand,
+though: see [Command line client](#command-line-client) below.
 
 `systemctl reload` re-reads the saved state without restarting the daemon, and
 applies it if it differs from what is running. If the
@@ -320,18 +336,6 @@ configured curves. That is safe while the daemon is running.
 
 If the daemon is killed or crashes in mode 3, the duties hold at the last
 temperature it sent until something restarts it. A normal stop returns to Smart.
-
-For instance:
-
-```bash
-echo MODE 0 | nc -U /run/coreliquid/control.sock
-```
-
-The daemon serves control clients between two temperature readings, so a command
-can take up to 2s to be answered.
-
-You rarely need to speak the protocol by hand, though: see
-[Command line client](#command-line-client) below.
 
 ## Command line client
 

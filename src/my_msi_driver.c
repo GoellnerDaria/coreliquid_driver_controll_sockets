@@ -551,6 +551,7 @@ int aio_write(const unsigned char *report)
 /**
  * Send a choice to the AIO.
  *
+ * \param choice the choice
  * \return 0 on success, -1 if the AIO didn't take all of it
  */
 int apply_choice(const Choice *choice)
@@ -633,6 +634,7 @@ void aio_retry(void)
 /**
  * Make a choice the current one, provided the AIO takes it.
  *
+ * \param choice the choice, already validated
  * \return 0 on success, -1 if the previous choice stays current
  */
 int change_choice(const Choice *choice)
@@ -824,6 +826,8 @@ void control_get_profile(char *answer, size_t answer_size)
 
 /**
  * Execute one control command and build the answer sent back to the client.
+ * "cooler not connected" and "curves unsupported" are part of the protocol: clients
+ * compare with them, so they can't be reworded. The other reasons can.
  *
  * \param cmd the command line received from the client
  * \param answer buffer the answer is written to
