@@ -64,7 +64,10 @@ starts with **-M** until you choose a mode again. You can delete them.
 
 Without **startd**, the program fails with exit code 1 when there is no cooler. The
 daemon starts anyway and keeps looking for it, see
-[When the cooler is disconnected](#when-the-cooler-is-disconnected).
+[When the cooler is disconnected](#when-the-cooler-is-disconnected). Nor does it exit
+for lack of a CPU temperature sensor, see
+[When the CPU temperature can't be read](#when-the-cpu-temperature-cant-be-read). It
+runs until it is stopped, and then exits with code 0.
 
 ## Daemon
 If you want this program to run as a daemon on your system, just:
@@ -107,7 +110,7 @@ The protocol is one line of text per connection, ending with a newline and at mo
 | Command | Answer | Effect |
 | --- | --- | --- |
 | `MODE `*n* | `OK` | Sets the cooling mode, same values as **-M**, and keeps it across restarts. `OK saved=0` if it is active but couldn't be saved. |
-| `STATUS` | `OK mode=5 temp=42 aio=1` | Current mode and last CPU temperature read, `aio=0` while the cooler is disconnected, `profile=`*id* in mode 3, plus fan and pump speeds once the AIO has reported them |
+| `STATUS` | `OK mode=5 temp=42 aio=1 sensor=1` | Current mode and last CPU temperature read, `aio=0` while the cooler is disconnected, `sensor=0` and `temp=0` while the CPU temperature can't be read, `profile=`*id* in mode 3, plus fan and pump speeds once the AIO has reported them |
 | `PING` | `OK` | Checks that the daemon is alive |
 | `CAPS` | `OK version=4 modes=0,1,2,4,5 persist=1 curves=0 rpm=1` | What this daemon supports |
 | `PROFILE `*id radiator waterblock pump* | `OK` | Applies a custom profile and keeps it like a mode, with `-DENABLE_CURVES` only |
@@ -132,6 +135,20 @@ that is found but refuses reports stays at `aio=0`.
 Meanwhile `MODE` and `PROFILE` are refused with `ERR cooler not connected` and nothing
 is saved, so what was active before is what comes back. The journal gets one line when
 the cooler is lost and one when it is back, not one per attempt.
+
+### When the CPU temperature can't be read
+
+The temperature comes from `temp1` of a `coretemp` or `k10temp` chip. After three failed
+readings in a row, about 6 seconds, the daemon tells the cooler 100 °C, so that it cools
+as if the CPU were hot, and `STATUS` answers `temp=0 sensor=0`. The first two failures
+are bridged with the last good reading. A reading below 1 °C or above 150 °C can't be
+true and counts as failed.
+
+The same happens at once if there is no usable reading when the daemon starts. Until a
+reading succeeds, the daemon tries the sensor it knows every 2 seconds and searches for
+one every 30 seconds, so a kernel module that is loaded later is found. Everything else
+keeps working, and normal operation returns by itself. The journal gets one line when
+the readings are lost and one when they are back.
 
 ### Custom profiles (experimental)
 
@@ -240,7 +257,7 @@ daemon alive
 ```
 
 While a custom profile is active, the status also has a line with its ID. While the
-cooler is disconnected, it ends with a line saying so:
+cooler is disconnected or the CPU temperature can't be read, it ends with a line saying so:
 
 ```bash
 coreliquidctl
@@ -248,6 +265,8 @@ mode: game (2)
 temp: 41 C
 cooler: not connected, check its USB cable (the daemon keeps retrying)
 ```
+
+Without a CPU temperature, it reads `temp: unknown`.
 
 Every mode has a one-letter alias, taken from the first letter of its name:
 

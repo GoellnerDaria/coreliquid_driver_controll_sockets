@@ -7,7 +7,7 @@ reach the installed daemon's socket nor its saved state.
 
     daemon = Daemon(self, curves=True)
     daemon.start("-M", "1")
-    daemon.ask("STATUS")            -> "OK mode=1 temp=45 aio=1"
+    daemon.ask("STATUS")            -> "OK mode=1 temp=45 aio=1 sensor=1"
     daemon.reports(MODE_REPORT)     -> what the cooler was sent
 """
 import atexit
@@ -32,6 +32,7 @@ ANY_REPORT = 0
 
 CYCLE_MS = 100          # instead of 2 s between two sensor readings
 RETRY_MS = 500          # instead of 10 s between two attempts to open the cooler
+SENSOR_RETRY_MS = 600   # instead of 30 s between two searches for a sensor
 PATIENCE = 5.0
 
 _build_dir = None
@@ -48,7 +49,7 @@ def build(curves=False):
         binary = os.path.join(_build_dir, "daemon-curves" if curves else "daemon")
         command = [os.environ.get("CC", "gcc"), "-Wall", "-Wextra", "-Werror", "-g",
                    '-DCONTROL_DIR="run"', '-DSTATE_DIR="state"', f"-DCYCLE_MS={CYCLE_MS}",
-                   f"-DAIO_RETRY_MS={RETRY_MS}",
+                   f"-DAIO_RETRY_MS={RETRY_MS}", f"-DSENSOR_RETRY_MS={SENSOR_RETRY_MS}",
                    *(["-DENABLE_CURVES"] if curves else []),
                    *os.environ.get("CFLAGS", "").split(),
                    SOURCE, STUBS, "-o", binary]
@@ -86,11 +87,12 @@ class Daemon:
         self.process = None
         self._plug_count = 0
         self._fail_order = 0
+        self._chips_order = 0
         os.mkdir(os.path.join(self.dir, "stub"))
         test.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         test.addCleanup(self.kill)
         self.plug_in()
-        self.set_chip("k10temp")
+        self.set_chips("k10temp")
         self.set_temperature(45)
 
     # --- The simulated hardware ---
@@ -126,9 +128,18 @@ class Daemon:
         """The CPU temperature, or None to make readings fail."""
         self._stub("temperature", degrees)
 
-    def set_chip(self, prefix):
-        """The sensor chip that is detected, or None for no chip at all."""
-        self._stub("chip", prefix)
+    def set_chips(self, *prefixes):
+        """The sensor chips that exist now, up to 4. Those found earlier stop working."""
+        self._chips_order += 1
+        self._stub("chips", " ".join([str(self._chips_order), *prefixes]))
+
+    def break_libsensors(self, broken=True):
+        """Make initialising libsensors fail, as with a faulty configuration file."""
+        self._stub("libsensors", int(broken))
+
+    def searches(self):
+        """The time in ms of every search for a sensor."""
+        return [int(at) for at, _ in self._logged("searches")]
 
     def set_speeds(self, fan1, fan2, fan3, waterblock, pump):
         self._stub("speeds", f"{fan1} {fan2} {fan3} {waterblock} {pump}")

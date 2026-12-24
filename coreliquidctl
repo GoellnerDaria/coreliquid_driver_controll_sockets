@@ -14,7 +14,7 @@ Usage: coreliquidctl [command]
 
 Commands:
   status, st             current mode, custom profile and CPU temperature, and
-                         whether the cooler is disconnected (the default)
+                         any cooler or sensor problem (the default)
   silent,  s             switch to silent mode  (0)
   balance, b             switch to balance mode (1)
   game,    g             switch to game mode    (2)
@@ -157,18 +157,26 @@ set_mode()
 show_status()
 {
     answer=$(send STATUS)
-    # OK mode=2 temp=41 aio=1, or OK mode=3 temp=41 aio=1 profile=<id>
+    # OK mode=2 temp=41 aio=1 sensor=1, or OK mode=3 temp=41 aio=1 sensor=1 profile=<id>
     mode=$(expr "$answer" : '.*mode=\([0-9]*\)' || true)
     temp=$(expr "$answer" : '.*temp=\([0-9]*\)' || true)
     profile=$(expr "$answer" : '.* profile=\([A-Za-z0-9_-]*\)' || true)
     aio=$(expr "$answer" : '.* aio=\([0-9]*\)' || true)
+    sensor=$(expr "$answer" : '.* sensor=\([0-9]*\)' || true)
     if [ -n "$mode" ] && [ -n "$temp" ]; then
         printf 'mode: %s (%s)\n' "$(mode_name "$mode")" "$mode"
         [ -z "$profile" ] || printf 'profile: %s\n' "$profile"
-        printf 'temp: %s C\n' "$temp"
-        # Older daemons don't say, and only ran with a cooler
+        # 0 stands for no reading
+        if [ "$temp" = 0 ]; then
+            echo 'temp: unknown'
+        else
+            printf 'temp: %s C\n' "$temp"
+        fi
+        # Older daemons don't say, and only ran with a cooler and a sensor
         [ "$aio" != 0 ] ||
             echo 'cooler: not connected, check its USB cable (the daemon keeps retrying)'
+        [ "$sensor" != 0 ] ||
+            echo 'sensor: cannot read the CPU temperature, so the cooler is run as if the CPU were hot (the daemon keeps retrying)'
     else
         # A daemon newer than this script may answer with more fields
         printf '%s\n' "$answer"

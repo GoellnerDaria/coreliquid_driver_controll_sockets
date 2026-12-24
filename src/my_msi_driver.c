@@ -16,6 +16,7 @@
 #include <sys/un.h>
 #include <hidapi/hidapi.h>
 #include <sensors/sensors.h>
+#include <sensors/error.h>
 
 // Where the daemon listens for control commands
 #ifndef CONTROL_DIR
@@ -44,6 +45,19 @@
 #ifndef AIO_RETRY_MS
 #define AIO_RETRY_MS  10000
 #endif
+
+// Shortest time between two searches for a CPU temperature sensor
+#ifndef SENSOR_RETRY_MS
+#define SENSOR_RETRY_MS 30000
+#endif
+// This many failed readings in a row, and the last good one no longer counts
+#define SENSOR_MAX_FAILURES 3
+// Readings outside of this can't be true. 0 also stands for "none" in the
+// status report.
+#define MIN_CPU_TEMP  1
+#define MAX_CPU_TEMP  150
+// What the AIO is told while the CPU temperature is unknown
+#define UNKNOWN_CPU_TEMP 100
 
 // What must survive a restart
 #ifndef STATE_DIR
@@ -125,6 +139,8 @@ volatile sig_atomic_t reload_requested = 0;
 
 // State reported to control clients
 Choice current = { .mode = SMART, .last_builtin = -1 };
+// The CPU temperature, or 0 while it is unknown. Never send it to the AIO
+// directly, that is what cooler_temperature() is for.
 int current_temp = 0;
 // Last speeds read from the AIO, in the order of the status report
 int rpm_valid = 0;
@@ -136,6 +152,14 @@ hid_device *aio = NULL;
 // What clients are told: whether the AIO runs the current choice and takes writes
 int aio_connected = 0;
 long next_aio_retry = 0;
+
+// The CPU temperature sensor, or NULL. Both belong to libsensors, and every
+// search replaces them.
+const sensors_chip_name *sensor_chip = NULL;
+const sensors_subfeature *sensor_input = NULL;
+int failed_readings = 0;                // in a row, while current_temp is still used
+int sensor_lost = 0;                    // whether the journal says so
+long next_sensor_search = 0;
 
 // The state file's content, or empty if it holds nothing usable
 char saved_state[STATE_SIZE] = "";
@@ -484,6 +508,15 @@ int apply_choice(const Choice *choice)
 }
 
 /**
+ * The temperature to send to the AIO. Without a known one, assume the worst: too
+ * loud is better than too hot.
+ */
+int cooler_temperature(void)
+{
+    return (current_temp > 0) ? current_temp : UNKNOWN_CPU_TEMP;
+}
+
+/**
  * Open the AIO and give it the current choice.
  *
  * \return 0 on success, -1 if it is absent or doesn't take everything
@@ -495,8 +528,7 @@ int aio_connect(void)
     aio = hid_open(AIO_VID, AIO_PID, NULL);
     // Try every kind of report the loop sends. An AIO that refuses one of them
     // would otherwise be lost again right after each attempt.
-    if ((apply_choice(&current) != 0) ||
-        ((current_temp > 0) && (push_temperature(current_temp) != 0)) ||
+    if ((apply_choice(&current) != 0) || (push_temperature(cooler_temperature()) != 0) ||
         (read_fan_speeds() != 0))
         return -1;
     aio_connected = 1;
@@ -704,8 +736,8 @@ void control_execute(const char *cmd, char *answer, size_t answer_size)
     else if (!strcmp(cmd, "GETPROFILE"))
         control_get_profile(answer, answer_size);
     else if (!strcmp(cmd, "STATUS")) {
-        len = snprintf(answer, answer_size, "OK mode=%d temp=%d aio=%d", current.mode, current_temp,
-                       aio_connected);
+        len = snprintf(answer, answer_size, "OK mode=%d temp=%d aio=%d sensor=%d", current.mode,
+                       current_temp, aio_connected, current_temp > 0);
         if (current.mode == CUSTOMIZE)
             len += snprintf(answer + len, answer_size - len, " profile=%s", current.profile.id);
         if (rpm_valid)
@@ -915,75 +947,124 @@ int read_fan_speeds(void)
     return 0;
 }
 
-/**
- * Monitor the CPU temperature and send it to the AIO.
- *
- * \param listen_fd the listening control socket, or -1 if there is none
- * \return 0 if the daemon was asked to stop, -1 if it could not monitor anything
- */
-int monitor_cpu_temperature(int listen_fd)
+// Replace the functions of libsensors that print configuration errors
+static void ignore_parse_error(const char *err, int lineno)
 {
-    int nr, ret;
-    int sensor_found = 0;
+    (void)err;
+    (void)lineno;
+}
+
+static void ignore_parse_error_wfn(const char *err, const char *filename, int lineno)
+{
+    (void)err;
+    (void)filename;
+    (void)lineno;
+}
+
+/**
+ * Look for the CPU temperature sensor. libsensors only lists the chips that were
+ * there when it was initialized, so it has to start over each time.
+ *
+ * \return 0 on success, -1 if there is no supported sensor
+ */
+int sensor_find(void)
+{
     const sensors_chip_name *chip;
     const sensors_feature *feature;
-    const sensors_subfeature *subfeature;
-    int itemp;
-    double temp;
+    int ret, nf, nr = 0;
 
-    // Initialize the libsensor library
+    next_sensor_search = now_ms() + SENSOR_RETRY_MS;
+    // Frees the chips, so the pointers have to go as well
+    sensor_chip = NULL;
+    sensor_input = NULL;
+    sensors_cleanup();
     ret = sensors_init(NULL);
     if (ret != 0) {
-        fprintf(stderr, "Error while initializing libsensor: %d\n", ret);
+        // Once is enough for this and for what libsensors itself has printed
+        if (!sensor_lost)
+            fprintf(stderr, "Error while initializing libsensor: %d\n", ret);
+        sensors_parse_error = ignore_parse_error;
+        sensors_parse_error_wfn = ignore_parse_error_wfn;
         return -1;
     }
 
-    // Loop on chips
-    nr = 0;
-    while (!stop && ((chip = sensors_get_detected_chips(NULL, &nr)) != NULL)) {
-        if (!strcmp(chip->prefix, "coretemp") || !strcmp(chip->prefix, "k10temp")) { // This chip gives CPU temperatures
-            // Loop on features for this chip
-            int nf = 0;
-            while (!stop && ((feature = sensors_get_features(chip, &nf)) != NULL)) {
-                if (feature->type == SENSORS_FEATURE_TEMP) {
-                    if (!strcmp(feature->name, "temp1")) { // This feature is the global core CPU temperature
-                        // Loop on subfeatures for this chip feature
-                        int ns = 0;
-                        while (!stop && ((subfeature = sensors_get_all_subfeatures(chip, feature, &ns)) != NULL)) {
-                            if (subfeature->type == SENSORS_SUBFEATURE_TEMP_INPUT) {
-                                // Temperature subfeature found, initialize the hidapi library
-                                sensor_found = 1;
-                                hid_init();
-                                // Listen to temperature in an infinite loop
-                                while (!stop) {
-                                    ret = sensors_get_value(chip, subfeature->number, &temp);
-                                    if (ret == 0) {
-                                        itemp = (int)temp;
-                                        current_temp = itemp;
-                                        push_temperature(itemp);
-                                    }
-                                    read_fan_speeds();
-                                    // Serve control clients until the next reading
-                                    control_poll(listen_fd, CYCLE_MS);
-                                    daemon_housekeeping(listen_fd);
-                                }
-                            }
-                        }
-                    }
-                }
+    while ((chip = sensors_get_detected_chips(NULL, &nr)) != NULL) {
+        // Only these chips give CPU temperatures
+        if (strcmp(chip->prefix, "coretemp") && strcmp(chip->prefix, "k10temp"))
+            continue;
+        nf = 0;
+        while ((feature = sensors_get_features(chip, &nf)) != NULL) {
+            // This feature is the global core CPU temperature
+            if ((feature->type != SENSORS_FEATURE_TEMP) || strcmp(feature->name, "temp1"))
+                continue;
+            sensor_input = sensors_get_subfeature(chip, feature, SENSORS_SUBFEATURE_TEMP_INPUT);
+            if (sensor_input != NULL) {
+                sensor_chip = chip;
+                return 0;
             }
         }
     }
-    
-    // Free resources
-    sensors_cleanup();
+    return -1;
+}
 
-    if (!sensor_found && !stop) {
-        fprintf(stderr, "No supported CPU temperature sensor found "
-                        "(need coretemp or k10temp with temp1)\n");
-        return -1;
+/**
+ * Update the CPU temperature. A few failed readings are bridged with the last good
+ * one. After that it is unknown until a reading succeeds.
+ */
+void read_cpu_temperature(void)
+{
+    double temp;
+
+    // A sensor that stopped working is searched for too: its chip may be back
+    // under another path, for instance after its module was reloaded
+    if ((current_temp == 0) && (now_ms() >= next_sensor_search))
+        sensor_find();
+
+    // NaN fails the comparisons as well
+    if ((sensor_chip != NULL) &&
+        (sensors_get_value(sensor_chip, sensor_input->number, &temp) == 0) &&
+        (temp >= MIN_CPU_TEMP) && (temp <= MAX_CPU_TEMP)) {
+        if (sensor_lost)
+            fprintf(stderr, "The CPU temperature is readable again\n");
+        current_temp = (int)temp;
+        failed_readings = 0;
+        sensor_lost = 0;
+        return;
     }
-    return 0;
+
+    if ((current_temp > 0) && (++failed_readings < SENSOR_MAX_FAILURES))
+        return;
+    current_temp = 0;
+    failed_readings = 0;
+    if (!sensor_lost)
+        fprintf(stderr, "%s. Running the cooler as if the CPU were hot, and looking for a "
+                        "sensor every %d s\n",
+                (sensor_chip != NULL) ? "Cannot read the CPU temperature"
+                                      : "No supported CPU temperature sensor found "
+                                        "(need coretemp or k10temp with temp1)",
+                SENSOR_RETRY_MS / 1000);
+    sensor_lost = 1;
+}
+
+/**
+ * The daemon's loop: serve control clients, and keep the AIO informed of the CPU
+ * temperature. Returns when the daemon is asked to stop. Neither a missing AIO
+ * nor a missing sensor ends it.
+ *
+ * \param listen_fd the listening control socket, or -1 if there is none
+ */
+void monitor_cpu_temperature(int listen_fd)
+{
+    while (!stop) {
+        // Serve control clients until the next reading
+        control_poll(listen_fd, CYCLE_MS);
+        if (stop)
+            break;
+        daemon_housekeeping(listen_fd);
+        read_cpu_temperature();
+        push_temperature(cooler_temperature());
+        read_fan_speeds();
+    }
 }
 
 /**
@@ -1037,9 +1118,8 @@ int apply_curves(const Profile *profile)
     }
     if ((aio_write(duties) != 0) || (aio_write(temps) != 0))
         return -1;
-    // The AIO only picks a duty when it is given a temperature. Without a
-    // reading yet, assume the worst rather than leave the zones idle.
-    return push_temperature((current_temp > 0) ? current_temp : 100);
+    // The AIO only picks a duty when it is given a temperature
+    return push_temperature(cooler_temperature());
 }
 
 
@@ -1123,6 +1203,8 @@ int main(int argc, char *argv[])
     if (start_daemon && (state_load(&saved, fan_mode) == 0))
         current = saved;
     if (start_daemon) {
+        // Before the AIO, which would otherwise be told that the CPU is hot
+        read_cpu_temperature();
         // Clients can only be told what is wrong if the daemon runs regardless
         if (aio_connect() != 0)
             fprintf(stderr, "Cannot reach the AIO device, trying again every %d s. "
@@ -1146,7 +1228,7 @@ int main(int argc, char *argv[])
         // A client hanging up mid-answer must not kill the daemon
         signal(SIGPIPE, SIG_IGN);
         listen_fd = control_open();
-        status = monitor_cpu_temperature(listen_fd);
+        monitor_cpu_temperature(listen_fd);
         // Custom duties only follow temperatures this daemon pushes, so don't
         // leave them frozen once it is gone
         if (current.mode == CUSTOMIZE)
@@ -1155,6 +1237,7 @@ int main(int argc, char *argv[])
             close(listen_fd);
             unlink(CONTROL_SOCK);
         }
+        sensors_cleanup();
     }
     // Close the device
     aio_close();

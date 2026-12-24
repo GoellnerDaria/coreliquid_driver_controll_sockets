@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 
 from daemon_harness import (ANY_REPORT, CPU_REPORT, DUTY_REPORT, RETRY_MS,  # noqa: E402
-                            SPEED_REPORT, TEMP_REPORT, Daemon, build, wait_until)
+                            SENSOR_RETRY_MS, SPEED_REPORT, TEMP_REPORT, Daemon, build, wait_until)
 
 RADIATOR = "30:25,40:35,50:45,60:60,70:75,75:85,80:100"
 WATERBLOCK = "31:30,41:40,51:50,61:60,71:75,76:85,81:100"
@@ -72,12 +72,13 @@ class HarnessTest(DaemonTest):
 
     def test_temperature_and_speeds_follow_the_simulation(self):
         daemon = self.daemon()
-        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=45 aio=1")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=45 aio=1 sensor=1")
         daemon.set_temperature(61)
         daemon.set_speeds(1180, 0, 0, 589, 1694)
         daemon.wait_cycles()
         self.assertEqual(daemon.ask("STATUS"),
-                         "OK mode=1 temp=61 aio=1 pump=1694 fan1=1180 fan2=0 fan3=0 wbfan=589")
+                         "OK mode=1 temp=61 aio=1 sensor=1 pump=1694 fan1=1180 fan2=0 fan3=0 "
+                         "wbfan=589")
         self.assertEqual(daemon.reports(CPU_REPORT)[-1][4], 61)
 
 
@@ -98,9 +99,9 @@ class ProfileTest(DaemonTest):
     def test_status_names_the_active_profile(self):
         daemon = self.daemon()
         daemon.ask(NIGHT)
-        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 aio=1 profile={UUID}")
+        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 aio=1 sensor=1 profile={UUID}")
         daemon.ask("MODE 2")
-        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45 aio=1")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45 aio=1 sensor=1")
 
     def test_getprofile_returns_what_was_sent(self):
         daemon = self.daemon()
@@ -129,8 +130,8 @@ class ProfileTest(DaemonTest):
             daemon.ask("GETPROFILE"),
             f"OK id={'x' * 36} radiator={longest} waterblock={longest} pump={longest}")
         self.assertEqual(daemon.ask("STATUS"),
-                         f"OK mode=3 temp=100 aio=1 profile={'x' * 36} pump=65535 fan1=65535 "
-                         "fan2=65535 fan3=65535 wbfan=65535")
+                         f"OK mode=3 temp=100 aio=1 sensor=1 profile={'x' * 36} pump=65535 "
+                         "fan1=65535 fan2=65535 fan3=65535 wbfan=65535")
         self.assertLess(len(daemon.ask("GETPROFILE")) + 1, 256)
         daemon.restart("-M", "1")
         self.assertIn("mode=3", daemon.ask("STATUS"))
@@ -230,7 +231,7 @@ class WithoutCurvesTest(DaemonTest):
         daemon = Daemon(self, curves=False)
         daemon.write_state(with_curves.saved_state())
         daemon.start("-M", "1")
-        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45 aio=1")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=2 temp=45 aio=1 sensor=1")
         self.assertNotIn(3, modes_sent(daemon))
 
 
@@ -327,7 +328,7 @@ class SavedStateTest(DaemonTest):
         daemon.ask(NIGHT)
         profile = daemon.ask("GETPROFILE")
         daemon.restart("-M", "1")
-        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 aio=1 profile={UUID}")
+        self.assertEqual(daemon.ask("STATUS"), f"OK mode=3 temp=45 aio=1 sensor=1 profile={UUID}")
         self.assertEqual(daemon.ask("GETPROFILE"), profile)
         self.assertEqual(daemon.reports(DUTY_REPORT)[-1], NIGHT_DUTIES)
         self.assertEqual(daemon.reports(TEMP_REPORT)[-1], NIGHT_TEMPS)
@@ -391,7 +392,7 @@ class SavedStateTest(DaemonTest):
                 daemon = Daemon(self, curves=True)
                 daemon.write_state(content)
                 daemon.start("-M", "4")
-                self.assertEqual(daemon.ask("STATUS"), "OK mode=4 temp=45 aio=1")
+                self.assertEqual(daemon.ask("STATUS"), "OK mode=4 temp=45 aio=1 sensor=1")
                 self.assertEqual(daemon.ask("GETPROFILE"), "ERR no profile configured")
                 self.assertIn("Ignoring damaged", daemon.log())
                 self.assertEqual(daemon.ask("MODE 4"), "OK")
@@ -505,7 +506,7 @@ class CoolerFailureTest(DaemonTest):
         daemon.fail_writes(TEMP_REPORT, count=1)
         self.assertEqual(daemon.ask(NIGHT), "ERR cooler not connected")
         self.assertEqual(daemon.reports(DUTY_REPORT)[-1], duties)
-        self.assertIn("aio=1 profile=other", daemon.ask("STATUS"))
+        self.assertIn("aio=1 sensor=1 profile=other", daemon.ask("STATUS"))
 
     def test_setting_a_mode_once_reports_failure(self):
         daemon = Daemon(self)
@@ -581,7 +582,7 @@ class ReconnectTest(DaemonTest):
         self.wait_for_aio(daemon, 0)
         daemon.set_temperature(63)
         daemon.wait_cycles()
-        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=63 aio=0")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=63 aio=0 sensor=1")
         self.assertIn("rpm=0", daemon.ask("CAPS"))
         daemon.plug_in()
         self.assertIn("pump=1694", self.wait_for_aio(daemon, 1))
@@ -652,6 +653,166 @@ class ReconnectTest(DaemonTest):
         daemon.fail_writes(DUTY_REPORT)
         self.assertEqual(daemon.stop(), 0)
         self.assertEqual(daemon.open_handles(), 0)
+
+
+class SensorTest(DaemonTest):
+    """What the cooler is sent, and what STATUS says, without a CPU temperature."""
+
+    def wait_for_sensor(self, daemon, value):
+        return wait_until(lambda: f"sensor={value}" in daemon.ask("STATUS") and
+                          daemon.ask("STATUS"), f"sensor never became {value}")
+
+    def temperatures(self, daemon):
+        return [report[4] | report[5] << 8 for report in daemon.reports(CPU_REPORT)]
+
+    def test_three_failed_readings_in_a_row_mean_hot(self):
+        # None is an error, the others are readings that can't be true
+        for reading in (None, "nan", "inf", -20, 0, 200):
+            with self.subTest(reading):
+                daemon = self.daemon()
+                daemon.set_temperature(reading)
+                self.assertEqual(self.wait_for_sensor(daemon, 0), "OK mode=1 temp=0 aio=1 sensor=0")
+                wait_until(lambda: self.temperatures(daemon)[-2:] == [100, 100])
+                # The last good value bridges the first two failures, nothing else is sent
+                self.assertEqual(set(self.temperatures(daemon)), {45, 100})
+
+    def test_the_first_two_failures_keep_the_last_reading(self):
+        daemon = self.daemon()
+        readings = lambda: len(daemon._logged("readings"))      # noqa: E731
+        statuses = {}
+        daemon.set_temperature(None)
+        start = readings()
+        while (failed := readings() - start) <= 5:
+            answer = daemon.ask("STATUS")
+            if readings() - start == failed:
+                statuses.setdefault(failed, answer)
+        self.assertIn("temp=45 aio=1 sensor=1", statuses[1])
+        self.assertIn("temp=0 aio=1 sensor=0", statuses[5])
+
+    def test_single_failures_go_unnoticed(self):
+        daemon = self.daemon()
+        logged = daemon.log()
+        for _ in range(4):
+            daemon.set_temperature(None)
+            daemon.wait_cycles(1)
+            daemon.set_temperature(46)
+            daemon.wait_cycles(2)
+            self.assertIn("temp=46 aio=1 sensor=1", daemon.ask("STATUS"))
+        self.assertNotIn(100, self.temperatures(daemon))
+        self.assertEqual(daemon.log(), logged)
+
+    def test_normal_operation_returns_with_the_readings(self):
+        daemon = self.daemon()
+        for degrees in (52, 53):
+            daemon.set_temperature(None)
+            self.wait_for_sensor(daemon, 0)
+            daemon.set_temperature(degrees)
+            self.assertEqual(self.wait_for_sensor(daemon, 1),
+                             f"OK mode=1 temp={degrees} aio=1 sensor=1")
+            wait_until(lambda: self.temperatures(daemon)[-1] == degrees)
+        self.assertEqual(daemon.log().count("Cannot read the CPU temperature"), 2)
+        self.assertEqual(daemon.log().count("is readable again"), 2)
+
+    def test_a_chip_that_goes_away_and_comes_back_is_found_again(self):
+        daemon = self.daemon()
+        daemon.set_chips()
+        self.wait_for_sensor(daemon, 0)
+        daemon.set_chips("nvme", "coretemp")
+        self.assertIn("temp=45 ", self.wait_for_sensor(daemon, 1))
+
+    def test_starts_without_a_sensor(self):
+        for chips in ([], ["nvme"]):
+            with self.subTest(chips):
+                daemon = Daemon(self, curves=True)
+                daemon.set_chips(*chips)
+                daemon.set_speeds(1180, 0, 0, 589, 1694)
+                daemon.start("-M", "1")
+                # The very first answer already tells
+                self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=0 aio=1 sensor=0 pump=1694 "
+                                                       "fan1=1180 fan2=0 fan3=0 wbfan=589")
+                self.assertEqual(daemon.ask("MODE 2"), "OK")
+                self.assertEqual(daemon.ask(NIGHT), "OK")
+                self.assertEqual(set(self.temperatures(daemon)), {100})
+                self.assertIn("No supported CPU temperature sensor", daemon.log())
+                daemon.set_chips("nvme", "k10temp")
+                self.assertIn("temp=45 aio=1 sensor=1", self.wait_for_sensor(daemon, 1))
+                self.assertEqual(daemon.stop(), 0)
+
+    def test_starts_with_a_sensor_that_cannot_be_read(self):
+        daemon = Daemon(self, curves=True)
+        daemon.set_temperature(None)
+        daemon.start("-M", "1")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=0 aio=1 sensor=0")
+        self.assertEqual(set(self.temperatures(daemon)), {100})
+
+    def test_a_normal_start_never_claims_to_be_hot(self):
+        daemon = Daemon(self, curves=True)
+        daemon.write_state(f"mode=3\nbuiltin=2\nprofile={UUID} {RADIATOR} {WATERBLOCK} {PUMP}\n")
+        daemon.start("-M", "1")
+        self.assertEqual(set(self.temperatures(daemon)), {45})
+
+    def test_searches_keep_their_pace_and_stay_quiet(self):
+        for broken in (False, True):
+            with self.subTest(broken=broken):
+                daemon = Daemon(self, curves=True)
+                daemon.set_chips()
+                daemon.break_libsensors(broken)
+                daemon.start("-M", "1")
+                logged = daemon.log()
+                self.assertEqual(logged.count("looking for"), 1)
+                slowest = 0
+                while len(daemon.searches()) < 5:
+                    asked = time.monotonic()
+                    self.assertIn("sensor=0", daemon.ask("STATUS"))
+                    slowest = max(slowest, time.monotonic() - asked)
+                times = daemon.searches()
+                for earlier, later in zip(times, times[1:]):
+                    self.assertGreaterEqual(later - earlier, SENSOR_RETRY_MS)
+                    self.assertLess(later - earlier, SENSOR_RETRY_MS * 2)
+                self.assertLess(slowest, 0.5)
+                self.assertEqual(daemon.log(), logged)
+                daemon.break_libsensors(False)
+                daemon.set_chips("k10temp")
+                self.wait_for_sensor(daemon, 1)
+                self.assertEqual(daemon.log().count("is readable again"), 1)
+
+    def test_a_working_sensor_is_not_searched_again(self):
+        daemon = self.daemon()
+        time.sleep(SENSOR_RETRY_MS * 1.5 / 1000)
+        self.assertEqual(len(daemon.searches()), 1)
+
+    def test_cooler_and_sensor_fail_and_return_independently(self):
+        daemon = Daemon(self, curves=True)
+        daemon.unplug()
+        daemon.set_chips()
+        daemon.start("-M", "1")
+        self.assertEqual(daemon.ask("STATUS"), "OK mode=1 temp=0 aio=0 sensor=0")
+        self.assertEqual(daemon.ask("MODE 2"), "ERR cooler not connected")
+
+        daemon.plug_in()        # the cooler returns first, and is told it is hot
+        wait_until(lambda: daemon.ask("STATUS") == "OK mode=1 temp=0 aio=1 sensor=0")
+        self.assertEqual(set(self.temperatures(daemon)), {100})
+
+        daemon.unplug()         # the sensor returns first
+        wait_until(lambda: "aio=0" in daemon.ask("STATUS"))
+        daemon.set_chips("k10temp")
+        wait_until(lambda: daemon.ask("STATUS") == "OK mode=1 temp=45 aio=0 sensor=1")
+        sent = len(self.temperatures(daemon))
+        daemon.plug_in()
+        wait_until(lambda: daemon.ask("STATUS") == "OK mode=1 temp=45 aio=1 sensor=1")
+        self.assertEqual(set(self.temperatures(daemon)[sent:]), {45})
+
+    def test_a_profile_applied_without_a_sensor_runs_hot(self):
+        daemon = self.daemon()
+        daemon.set_temperature(None)
+        self.wait_for_sensor(daemon, 0)
+        sent = len(self.temperatures(daemon))
+        self.assertEqual(daemon.ask(NIGHT), "OK")
+        self.assertEqual(set(self.temperatures(daemon)[sent:]), {100})
+        self.assertIn(f"temp=0 aio=1 sensor=0 profile={UUID}", daemon.ask("STATUS"))
+        self.assertEqual(daemon.stop(), 0)
+        self.assertEqual(modes_sent(daemon)[-1], 5)
+        self.assertEqual(self.temperatures(daemon)[-1], 100)
 
 
 if __name__ == "__main__":

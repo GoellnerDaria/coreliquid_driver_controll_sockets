@@ -171,51 +171,115 @@ int HID_API_EXPORT hid_read_timeout(hid_device *dev, unsigned char *data, size_t
     return (int)length;
 }
 
+// One initialisation of libsensors. The chips it detected belong to it: its
+// pointers die with sensors_cleanup(), and like real sysfs paths they don't
+// follow a chip that goes away and comes back.
+#define MAX_CHIPS 4
+struct detection {
+    int order, count;
+    char prefixes[MAX_CHIPS][32];
+    sensors_chip_name chips[MAX_CHIPS];
+};
+static struct detection *detected = NULL;
+
+void (*sensors_parse_error)(const char *err, int lineno) = NULL;
+void (*sensors_parse_error_wfn)(const char *err, const char *filename, int lineno) = NULL;
+
+// Which time the chips were set, or 0 if there are none
+static int chips_order(void)
+{
+    int order = 0;
+
+    read_file(STUB("chips"), "%d", &order);
+    return order;
+}
+
 int sensors_init(FILE *input)
 {
+    struct detection *d;
+    int i, broken = 0;
+
     (void)input;
+    if (detected != NULL) {
+        fprintf(stderr, "stub: sensors_init() without sensors_cleanup() leaks\n");
+        abort();
+    }
+    log_event(STUB("searches"), "init");
+    if ((read_file(STUB("libsensors"), "%d", &broken) == 1) && broken) {
+        if (sensors_parse_error_wfn != NULL)
+            sensors_parse_error_wfn("syntax error", "sensors3.conf", 1);
+        else
+            fprintf(stderr, "stub: syntax error in sensors3.conf\n");
+        return -SENSORS_ERR_PARSE;
+    }
+    d = calloc(1, sizeof(*d));
+    if (d == NULL)
+        return -SENSORS_ERR_KERNEL;
+    d->count = read_file(STUB("chips"), "%d %31s %31s %31s %31s", &d->order, d->prefixes[0],
+                         d->prefixes[1], d->prefixes[2], d->prefixes[3]) - 1;
+    for (i = 0; i < d->count; i++)
+        d->chips[i].prefix = d->prefixes[i];
+    detected = d;
     return 0;
 }
 
 void sensors_cleanup(void)
 {
+    free(detected);
+    detected = NULL;
 }
 
 const sensors_chip_name *sensors_get_detected_chips(const sensors_chip_name *match, int *nr)
 {
-    static char prefix[32];
-    static sensors_chip_name chip = { .prefix = prefix };
-
     (void)match;
-    if (((*nr)++ > 0) || (read_file(STUB("chip"), "%31s", prefix) != 1))
+    if ((detected == NULL) || (*nr >= detected->count))
         return NULL;
-    return &chip;
+    return &detected->chips[(*nr)++];
 }
 
+// Every chip has two temperatures, and the one to use isn't the first
 const sensors_feature *sensors_get_features(const sensors_chip_name *name, int *nr)
 {
-    static char label[] = "temp1";
-    static const sensors_feature feature = { .name = label, .type = SENSORS_FEATURE_TEMP };
+    static char other[] = "temp2", wanted[] = "temp1";
+    static const sensors_feature features[] = {
+        { .name = other, .number = 0, .type = SENSORS_FEATURE_TEMP },
+        { .name = wanted, .number = 1, .type = SENSORS_FEATURE_TEMP },
+    };
 
     (void)name;
-    return ((*nr)++ > 0) ? NULL : &feature;
+    return (*nr >= 2) ? NULL : &features[(*nr)++];
 }
 
-const sensors_subfeature *sensors_get_all_subfeatures(const sensors_chip_name *name,
-                                                      const sensors_feature *feature, int *nr)
+const sensors_subfeature *sensors_get_subfeature(const sensors_chip_name *name,
+                                                 const sensors_feature *feature,
+                                                 sensors_subfeature_type type)
 {
-    static char label[] = "temp1_input";
-    static const sensors_subfeature input = { .name = label, .type = SENSORS_SUBFEATURE_TEMP_INPUT };
+    static const sensors_subfeature inputs[] = {
+        { .number = 0, .type = SENSORS_SUBFEATURE_TEMP_INPUT },
+        { .number = 1, .type = SENSORS_SUBFEATURE_TEMP_INPUT },
+    };
 
     (void)name;
-    (void)feature;
-    return ((*nr)++ > 0) ? NULL : &input;
+    return (type == SENSORS_SUBFEATURE_TEMP_INPUT) ? &inputs[feature->number] : NULL;
 }
 
 int sensors_get_value(const sensors_chip_name *name, int subfeat_nr, double *value)
 {
-    (void)name;
-    (void)subfeat_nr;
+    int i = 0;
+
+    while ((detected != NULL) && (i < detected->count) && (name != &detected->chips[i]))
+        i++;
+    if ((detected == NULL) || (i == detected->count)) {
+        fprintf(stderr, "stub: chip used after sensors_cleanup()\n");
+        abort();
+    }
     log_line(STUB("readings"), "read");
+    if (detected->order != chips_order())
+        return -SENSORS_ERR_KERNEL;
+    // What a reading from the wrong chip or temperature looks like
+    if ((subfeat_nr != 1) || (strcmp(name->prefix, "coretemp") && strcmp(name->prefix, "k10temp"))) {
+        *value = 13;
+        return 0;
+    }
     return (read_file(STUB("temperature"), "%lf", value) == 1) ? 0 : -SENSORS_ERR_KERNEL;
 }

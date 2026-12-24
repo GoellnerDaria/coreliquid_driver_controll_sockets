@@ -51,6 +51,16 @@ class CoreliquidctlTest(unittest.TestCase):
                          "mode: balance (1)\ntemp: 45 C\n"
                          "cooler: not connected, check its USB cable (the daemon keeps retrying)\n")
 
+    def test_a_failed_sensor_is_pointed_out(self):
+        self.daemon.set_temperature(None)
+        wait_until(lambda: "sensor=0" in self.daemon.ask("STATUS"))
+        result = self.run_ctl("status")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout,
+                         "mode: balance (1)\ntemp: unknown\n"
+                         "sensor: cannot read the CPU temperature, so the cooler is run as if the "
+                         "CPU were hot (the daemon keeps retrying)\n")
+
     def test_a_refusal_is_an_error(self):
         self.daemon.fail_writes()
         result = self.run_ctl("game")
